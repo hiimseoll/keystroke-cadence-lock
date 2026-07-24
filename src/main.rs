@@ -61,28 +61,32 @@ fn main() -> ! {
         &mut peripherals.SYSCTRL,
         &mut peripherals.NVMCTRL,
     );
-//  let sysclk_hz = clocks.gclk0().freq().0; // 보통 48_000_000
+    //  let sysclk_hz = clocks.gclk0().freq().0; // 보통 48_000_000
     let sysclk_hz: u32 = 48_000_000;
 
     init_systick(&mut core.SYST, sysclk_hz);
 
     let pins = Pins::new(peripherals.PORT);
 
+    let mut led = pins.pa17.into_push_pull_output();
+    let _ = led.set_low();
+    let mut led_state = false;
+
     let mut row_pins: [DynPin; ROWS] = [
+        pins.pa11.into_push_pull_output().into(),
         pins.pa08.into_push_pull_output().into(),
         pins.pa09.into_push_pull_output().into(),
-        pins.pa10.into_push_pull_output().into(),
-        pins.pa11.into_push_pull_output().into(),
+        pins.pb08.into_push_pull_output().into(),
     ];
     for row in row_pins.iter_mut() {
         let _ = row.set_low();
     }
 
     let col_pins: [DynPin; COLS] = [
-        pins.pa04.into_pull_down_input().into(),
-        pins.pa05.into_pull_down_input().into(),
         pins.pa06.into_pull_down_input().into(),
+        pins.pa05.into_pull_down_input().into(),
         pins.pa07.into_pull_down_input().into(),
+        pins.pb09.into_pull_down_input().into(),
     ];
 
     let mut press_ts: [u32; PIN_LEN] = [0; PIN_LEN];
@@ -104,6 +108,12 @@ fn main() -> ! {
                     last_key = Some(k);
                     if key_count < PIN_LEN {
                         press_ts[key_count] = candidate_since;
+                    }
+                    led_state = !led_state;
+                    if led_state {
+                        let _ = led.set_high();
+                    } else {
+                        let _ = led.set_low();
                     }
                 }
             }
@@ -134,6 +144,12 @@ fn main() -> ! {
             key_count = 0;
         }
     }
+   /*
+        let _ = led.set_high();
+        cortex_m::asm::delay(8_000_000);
+        let _ = led.set_low();
+        cortex_m::asm::delay(8_000_000);
+    }*/
 }
 
 fn scan_matrix(row_pins: &mut [DynPin; ROWS], col_pins: &[DynPin; COLS]) -> Option<char> {
