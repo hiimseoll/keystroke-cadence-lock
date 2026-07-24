@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 atsamd-hal = { version = "0.16", features = ["samd21g", "unproven"] }
+portable-atomic = { version = "1", features = ["unsafe-assume-single-core"] }
 cortex-m = "0.7"
 cortex-m-rt = "0.7"
 embedded-hal = "0.2"
