@@ -4,9 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
-embassy-rp = { version = "0.10", features = ["rp2040", "boot2-w25q080", "time-driver"] }
-embassy-time = "0.5"
+embassy-executor = { git = "https://github.com/embassy-rs/embassy.git", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-rp = { git = "https://github.com/embassy-rs/embassy.git", features = ["rp2040", "boot2-w25q080", "time-driver", "defmt"] }
+embassy-time = { git = "https://github.com/embassy-rs/embassy.git", features = ["defmt", "defmt-timestamp-uptime"] }
+cyw43 = { git = "https://github.com/embassy-rs/embassy.git", features = ["defmt"] }
+cyw43-pio = { git = "https://github.com/embassy-rs/embassy.git", features = ["defmt"] }
 cortex-m-rt = "0.7"
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
-panic-halt = "0.2"
+static_cell = "2"
+portable-atomic = { version = "1", features = ["critical-section"] }
+defmt = "1.0.1"
+defmt-rtt = "1.0.0"
+panic-probe = { version = "1.0.0", features = ["print-defmt"] }
