@@ -8,6 +8,8 @@
 #![no_std]
 #![no_main]
 
+mod model;
+
 use core::fmt::Write as _;
 use cyw43::aligned_bytes;
 use cyw43_pio::{DEFAULT_CLOCK_DIVIDER, PioSpi};
@@ -139,9 +141,21 @@ async fn main(spawner: Spawner) {
                         let _ = release_ts.push(now);
                     }
                     if k == '#' && recording {
-                        send_and_reset(&mut press_ts, &mut release_ts, &mut uart_tx).await;
+                        let verdict = send_and_reset(&mut press_ts, &mut release_ts, &mut uart_tx).await;
                         recording = false;
-                        control.gpio_set(0, false).await;
+                        match verdict {
+                            Some((true, error)) => {
+                                defmt::warn!("cadence anomaly, reconstruction error = {}", error);
+                                blink_anomaly(&mut control).await;
+                            }
+                            Some((false, error)) => {
+                                defmt::info!("cadence ok, reconstruction error = {}", error);
+                                control.gpio_set(0, false).await;
+                            }
+                            None => {
+                                control.gpio_set(0, false).await;
+                            }
+                        }
                     }
                 }
                 last_key = None;
@@ -185,29 +199,58 @@ async fn send_and_reset(
     press_ts: &mut Vec<u64, MAX_DIGITS>,
     release_ts: &mut Vec<u64, MAX_DIGITS>,
     uart_tx: &mut UartTx<'static, embassy_rp::uart::Blocking>,
-) {
+) -> Option<(bool, f32)> {
     let n = press_ts.len().min(release_ts.len());
     if n == 0 {
         press_ts.clear();
         release_ts.clear();
-        return;
+        return None;
     }
 
     let mut line: String<256> = String::new();
     let _ = write!(line, "{}", n);
+
+    let mut dwells: Vec<u64, MAX_DIGITS> = Vec::new();
     for i in 0..n {
         let dwell = release_ts[i].wrapping_sub(press_ts[i]);
+        let _ = dwells.push(dwell);
         let _ = write!(line, ",{}", dwell);
     }
+    let mut intervals: Vec<u64, MAX_DIGITS> = Vec::new();
     for i in 1..n {
         let interval = press_ts[i].wrapping_sub(press_ts[i - 1]);
+        let _ = intervals.push(interval);
         let _ = write!(line, ",{}", interval);
     }
     let _ = line.push('\n');
     let _ = uart_tx.blocking_write(line.as_bytes());
 
+    // 등록된 PIN은 4자리 고정(모델도 그 기준으로 학습됨) — 그 외 자릿수는 로깅만 하고 추론은 건너뜀.
+    let verdict = if n == 4 {
+        let mut raw = [0f32; model::FEATURE_LEN];
+        for i in 0..4 {
+            raw[i] = dwells[i] as f32;
+        }
+        for i in 0..3 {
+            raw[4 + i] = intervals[i] as f32;
+        }
+        Some(model::is_anomalous(&raw))
+    } else {
+        None
+    };
+
     press_ts.clear();
     release_ts.clear();
+    verdict
+}
+
+async fn blink_anomaly(control: &mut cyw43::Control<'static>) {
+    for _ in 0..3 {
+        control.gpio_set(0, true).await;
+        Timer::after(Duration::from_millis(100)).await;
+        control.gpio_set(0, false).await;
+        Timer::after(Duration::from_millis(100)).await;
+    }
 }
 
 async fn scan_matrix(
