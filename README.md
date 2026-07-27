@@ -1,26 +1,39 @@
 # keystroke-cadence-lock (RP2040 / embassy-rp)
 
-브랜치: `feat/rp2040-embassy-port` (`master`에서 분기)
+브랜치: `feat/data-collection-uart` (`feat/rp2040-embassy-port`에서 분기)
 
-PIN 입력 리듬을 학습해 인증에 활용하는 도어락 프로젝트. SAMD21 버전은 `setup/samd21-toolchain` 브랜치 참고. 이 문서는 RP2040 + embassy-rp 포팅 진행 상황 기록.
+PIN 입력 리듬을 학습해 인증에 활용하는 도어락 프로젝트. SAMD21 버전은 `setup/samd21-toolchain` 브랜치 참고. 이 문서는 RP2040 + embassy-rp 포팅 및 데이터 수집 진행 상황 기록.
 
 ## 타겟 하드웨어
 
 - 보드: Raspberry Pi Pico W
 - 칩: RP2040 (Cortex-M0+ 듀얼코어, 133MHz, 264KB SRAM, 외장 QSPI 플래시)
-- WiFi(CYW43439)는 현재 미사용. 향후 Firebase 로깅 확장 시 사용 예정.
+- WiFi(CYW43439): 온보드 LED 제어용으로 사용 중. 향후 Firebase 로깅 확장 예정.
+- 키패드: 4x4 매트릭스, row=GP20/21/22/26, col=GP19/18/17/16
+- UART0 TX: GP0 (Jetson Nano 또는 USB-시리얼 변환기로 데이터 전송용)
 
 ## 툴체인
 
-타겟: `thumbv6m-none-eabi` (SAMD21과 동일 아키텍처, rustup target 재설치 불필요)
+타겟: `thumbv6m-none-eabi`
 
 ### Cargo.toml
 ```toml
 [dependencies]
-embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
-embassy-rp = { version = "0.10", features = ["rp2040", "boot2-w25q080", "time-driver"] }
-embassy-time = "0.5"
+embassy-executor = { git = "https://github.com/embassy-rs/embassy.git", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-rp = { git = "https://github.com/embassy-rs/embassy.git", features = ["rp2040", "boot2-w25q080", "time-driver", "defmt"] }
+embassy-time = { git = "https://github.com/embassy-rs/embassy.git", features = ["defmt", "defmt-timestamp-uptime"] }
+cyw43 = { git = "https://github.com/embassy-rs/embassy.git", features = ["defmt"] }
+cyw43-pio = { git = "https://github.com/embassy-rs/embassy.git", features = ["defmt"] }
+cortex-m-rt = "0.7"
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+static_cell = "2"
+portable-atomic = { version = "1", features = ["critical-section"] }
+defmt = "1.0.1"
+defmt-rtt = "1.0.0"
+panic-probe = { version = "1.0.0", features = ["print-defmt"] }
+heapless = "0.8"
 ```
+embassy 계열 크레이트는 전부 같은 git 커밋으로 통일 (버전 불일치로 인한 이중 링크 문제 방지, 아래 트러블슈팅 참고).
 
 ### .cargo/config.toml
 ```toml
@@ -30,9 +43,10 @@ target = "thumbv6m-none-eabi"
 [target.thumbv6m-none-eabi]
 runner = "elf2uf2-rs -d"
 ```
-Pico W는 실제 Raspberry Pi Pico이므로 `elf2uf2-rs -d`가 그대로 동작 (SAMD21과 달리 별도 수동 변환 불필요).
+Pico W는 실제 Raspberry Pi Pico이므로 `elf2uf2-rs -d`가 그대로 동작 (BOOTSEL 버튼 누른 채로 연결 → `cargo run`).
 
-### memory.x
+### memory.x / build.rs
+SAMD21과 달리 RP2040은 플래시 앞부분에 2단계 부트로더(BOOT2) 영역이 필요:
 ```
 MEMORY {
     BOOT2 : ORIGIN = 0x10000000, LENGTH = 0x100
@@ -49,27 +63,79 @@ SECTIONS {
     } > BOOT2
 } INSERT BEFORE .text;
 ```
-RP2040은 SAMD21과 달리 플래시 앞부분에 2단계 부트로더(BOOT2) 영역이 필요. 실제 부트로더 바이너리는 `embassy-rp`의 `boot2-w25q080` feature가 제공.
-
-### build.rs
-memory.x를 링커 검색 경로에 등록하고 `link.x` 사용을 지시. SAMD21 버전과 동일한 내용.
+BOOT2 바이너리 자체는 `embassy-rp`의 `boot2-w25q080` feature가 제공. build.rs는 memory.x를 링커 검색 경로에 등록하고 `link.x` 사용을 지시 (SAMD21 버전과 동일).
 
 ## 트러블슈팅 기록
 
-- **`embassy-rp` feature 이름**: 초기 crates.io 버전(0.2.0)에는 `rp2040` feature가 없었음 — 그 버전은 RP2040 단일 지원이라 별도 선택 불필요, 대신 `boot2-w25q080` 같은 boot2 종류만 선택. 이후 최신 버전(0.10.0)에서는 RP235x까지 같이 지원하게 되며 `rp2040`/`rp235xa`/`rp235xb` 중 명시적 선택이 다시 필요해짐.
-- **`embassy-executor` feature 이름 변경**: `arch-cortex-m` → `platform-cortex-m`으로 개명됨 (버전에 따라 다름).
-- **`invalid instruction mnemonic 'sev'` 에러**: embassy나 rustc 버그가 아니라 `.cargo/config.toml` 대신 `.config/config.toml`에 설정 파일을 만들어서 타겟 지정이 적용되지 않았던 것이 원인. 경로를 `.cargo/config.toml`로 바로잡아 해결.
-- **git 의존성 → crates.io 버전 재전환**: 위 문제를 해결하기 전까지는 embassy 관련 크레이트 버그로 추정해 git 저장소 직접 참조로 전환했었음. 원인이 config 경로였음을 확인한 후, crates.io에 이미 배포된 0.10.0으로 되돌림 (git 의존성 대비 빌드 속도/재현성 이점).
-- **`rp-pac` 관련 에러("must enable rp2040 or rp235x")**: `embassy-rp`에 칩 feature를 명시하지 않아 하위 크레이트(`rp-pac`)가 레지스터 정의를 생성하지 못해 발생. `rp2040` feature 추가로 해결.
+### 툴체인 기본 설정
+- **`embassy-rp` feature 이름**: 구버전(0.2.0 등)은 RP2040 단일 지원이라 별도 chip feature 불필요, 최신 버전은 RP235x도 지원하며 `rp2040`/`rp235xa`/`rp235xb` 중 명시적 선택 필요.
+- **`embassy-executor` feature 이름 변경**: `arch-cortex-m` → `platform-cortex-m` (버전에 따라 다름).
+- **`invalid instruction mnemonic 'sev'` 에러**: embassy/rustc 버그가 아니라 `.cargo/config.toml`을 `.config/config.toml`(오타)에 만들어서 타겟 지정이 안 먹혔던 것이 원인.
+
+### cyw43 (WiFi 칩) 브링업
+- **`PioSpi::new`/`cyw43::new` 인자 불일치**: 크레이트 버전마다 시그니처가 달라 문서/기억만으로는 안 맞음 — git 체크아웃 로컬 소스(`~/.cargo/git/checkouts/...`)를 직접 읽어서 정확한 시그니처 확인. 공식 예제(`examples/rp/src/bin/wifi_blinky.rs`)를 그대로 참고하는 게 제일 확실.
+- **펌웨어 바이너리 3개 필요**: `43439A0.bin`, `43439A0_clm.bin`, `nvram_rp2040.bin` (처음엔 2개만 받아서 실패). `cyw43::aligned_bytes!` 매크로로 로드해야 함 (`include_bytes!`는 타입 불일치).
+- **DMA 채널 2개 + 인터럽트 바인딩 필요**: `dma::Channel::new(p.DMA_CHx, Irqs)`로 감싸야 하고, `bind_interrupts!`에 `DMA_IRQ_0` 라인 추가 필요.
+- **embassy-rp 이중 버전 링크 에러**: `cyw43-pio`(crates.io 버전)가 내부적으로 원하는 embassy-rp 버전과 우리가 지정한 버전이 달라 두 버전이 동시에 컴파일되며 대량의 에러 발생. embassy 계열을 전부 같은 git 커밋으로 통일해 해결.
+- **`defmt` 관련 연쇄 에러**: `cyw43`가 내부적으로 `defmt` 매크로를 사용하므로 `panic-halt`로는 회피 불가. 게다가 `defmt`/`defmt-rtt`/`panic-probe`뿐 아니라 **embassy-executor/embassy-rp/embassy-time/cyw43/cyw43-pio 각각에도 `defmt` feature를 개별적으로 켜야** 함. 버전도 0.3/0.4대가 아니라 1.0.1/1.0.0/1.0.0 (공식 예제 Cargo.toml에서 확인).
+- **`_defmt_panic` undefined symbol**: `panic-probe`가 `#[panic_handler]`는 자동 제공하지만, `defmt::panic!`/`unwrap!`이 쓰는 `_defmt_panic`은 사용자가 직접 등록해야 함:
+  ```rust
+  #[defmt::panic_handler]
+  fn panic() -> ! {
+      panic_probe::hard_fault();
+  }
+  ```
+- **Cargo.lock 잔여물**: Cargo.toml을 여러 번 고치는 과정에서 이제 안 쓰는 옛날 버전이 lock 파일에 orphan으로 남아 에러의 원인처럼 보이는 경우가 있었음. `cargo tree -i <pkg>@<version>`으로 실제 의존 여부를 확인하거나, 의심되면 `rm Cargo.lock && cargo clean`으로 완전히 새로 풀어보는 게 확실.
+
+## 데이터 수집 프로토콜
+
+### 키 매핑 (물리 배치: S1~4 / S5~8 / S9~12 / S13~16, 각 행 4개)
+
+| 물리 스위치 | 값 |
+|---|---|
+| S13 | 1 |
+| S9  | 2 |
+| S5  | 3 |
+| S14 | 4 |
+| S10 | 5 |
+| S6  | 6 |
+| S15 | 7 |
+| S11 | 8 |
+| S7  | 9 |
+| S12 | 0 |
+| S16 | `*` (녹음 시작) |
+| S8  | `#` (녹음 종료) |
+
+S1, S2, S3, S4는 미사용.
+
+### 입력 구분 방식
+- `*` 입력 시: 온보드 LED ON, 타이밍 버퍼 초기화하고 녹음 시작
+- 녹음 중 숫자 키: press/release 타임스탬프 기록
+- `#` 입력 시: 지금까지 모은 타이밍으로 dwell/interval 계산 → UART 전송 → LED OFF → 버퍼 초기화
+- 녹음 중 `*`를 다시 누르면: 지금까지 모은 거 버리고 처음부터 재시작 (오타 시 별도 취소 키 없이 재입력으로 처리)
+
+### UART 전송 포맷 (GP0, 115200bps 기본)
+```
+<자릿수>,<dwell1>,<dwell2>,...,<dwellN>,<interval1>,...,<intervalN-1>\n
+```
+자릿수(N)가 가변이라 맨 앞에 개수를 먼저 보내 파싱 가능하게 함.
+
+### 수신/로깅 (Jetson Nano 없을 때는 노트북 + USB-시리얼 변환기로 임시 진행)
+`data/logger.py` — pyserial로 UART 라인 읽어서 CSV에 append. 컬럼: `timestamp, digit_count, dwell1..N, interval1..N-1` (가변 길이 대응).
+
+### 수집 절차
+- 하루에 몰아서 X, 최소 4~5일에 걸쳐 하루 8~10회, 조건(아침/저녁, 급함/여유) 섞기
+- 목표 40~50 정상 샘플 → `data/normal_samples.csv`
+- 공격자(모방) 샘플: 지인 2~3명, PIN 노출 후 모방 입력 5~10회 → `data/mimic_samples.csv` (학습에 사용 안 함, 임계값 검증 전용)
 
 ## 현재 상태
 
-- 툴체인 설정 완료, 링크까지 성공 확인 (`cargo build`)
-- `src/main.rs`는 아직 기본 템플릿(`std`, `println!`) 상태 — 다음 단계에서 embassy-rp 기반 키패드 스캔 코드로 교체 예정
-- 커밋: `build: configure embassy-rp toolchain for RP2040 Pico W`
+- 툴체인 + cyw43 WiFi 브링업 + 키패드 스캔/디바운스 완료, 실물 확인됨 (키 입력 시 LED 반응 확인)
+- `*`/`#` 기반 가변 길이 PIN 입력 구분 + UART 전송 로직 작성, 빌드 성공 (`cargo check`/`cargo build`)
+- 아직 미완료: 실물 키 매핑 검증(각 버튼이 의도한 숫자로 인식되는지), UART 실제 수신 테스트, `data/logger.py` 동작 확인
 
 ## 다음 단계
 
-- `src/main.rs`를 `#![no_std]` / embassy async 구조로 교체
-- 매트릭스 키패드 스캔 + 디바운스 로직 포팅 (SAMD21 버전 로직 기반, GPIO API만 embassy-rp 방식으로 변경)
-- 온보드 LED 확인 방식 결정 (Pico W는 GPIO 직결이 아니라 CYW43439 경유 필요)
+- 실물 플래시 후 키 매핑 검증 (버튼별 눌러서 UART로 확인)
+- USB-시리얼 변환기로 UART 수신 테스트, `logger.py` 동작 확인
+- 실제 데이터 수집 시작
