@@ -12,7 +12,7 @@ import sys
 
 import serial
 
-DEFAULT_PORT = "/dev/ttyUSB0"  # USB-시리얼 변환기 기준. 직결 UART면 /dev/ttyTHS1 등으로 변경
+DEFAULT_PORT = "/dev/ttyTHS1"  # Jetson Nano 40핀 헤더 UART 직결. USB-시리얼 변환기 쓰면 /dev/ttyUSB0 등으로 변경
 BAUD_RATE = 115200
 
 
@@ -29,7 +29,9 @@ def main():
          open(args.out, "a", newline="") as f:
         writer = csv.writer(f)
         if not file_exists:
-            writer.writerow(["timestamp", "digit_count", "values"])
+            # 컬럼 수는 digit_count(n)에 따라 가변 (dwell n개 + interval n-1개).
+            # 헤더는 앞 두 컬럼만 명시하고 나머지는 값 개수로 판단.
+            writer.writerow(["timestamp", "digit_count"])
             f.flush()
 
         print(f"Listening on {args.port} @ {args.baud} baud. Ctrl+C to stop.")
