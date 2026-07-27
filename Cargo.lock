@@ -939,6 +939,7 @@ dependencies = [
  "defmt-rtt",
  "embassy-executor",
  "embassy-rp",
+ "embassy-sync 0.8.0 (git+https://github.com/embassy-rs/embassy.git)",
  "embassy-time",
  "heapless 0.8.0",
  "panic-probe",
