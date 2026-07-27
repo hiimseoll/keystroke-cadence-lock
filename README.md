@@ -1,6 +1,6 @@
 # keystroke-cadence-lock (RP2040 / embassy-rp)
 
-브랜치: `feat/data-collection-uart` (`feat/rp2040-embassy-port`에서 분기)
+브랜치: `feat/onboard-cnn-inference` (`feat/data-collection-uart`에서 분기)
 
 PIN 입력 리듬을 학습해 인증에 활용하는 도어락 프로젝트. SAMD21 버전은 `setup/samd21-toolchain` 브랜치 참고. 이 문서는 RP2040 + embassy-rp 포팅 및 데이터 수집 진행 상황 기록.
 
@@ -11,6 +11,7 @@ PIN 입력 리듬을 학습해 인증에 활용하는 도어락 프로젝트. SA
 - WiFi(CYW43439): 온보드 LED 제어용으로 사용 중. 향후 Firebase 로깅 확장 예정.
 - 키패드: 4x4 매트릭스, row=GP20/21/22/26, col=GP19/18/17/16
 - UART0 TX: GP0 (Jetson Nano 또는 USB-시리얼 변환기로 데이터 전송용)
+- 부저: GP11 (PWM_SLICE5 채널B), 인증 결과 피드백음 출력용
 
 ## 툴체인
 
@@ -148,15 +149,38 @@ S1, S2, S3, S4는 미사용.
 - 체크포인트를 불러와 정상 샘플 및 `mimic_samples*.csv` 각 파일에 대해 재평가
 - 샘플별 복원오차와 통과/거부 여부, 파일(사람)별 요약, 전체 합산 오탐(false accept) 비율 출력
 
+## 온디바이스 추론 (src/model.rs)
+
+`data/train.py`가 출력한 Rust `const` 배열(정규화 파라미터, 임계값, 레이어별 가중치)을 그대로 붙여넣은 순수 연산 모듈. `no_std` 환경이라 외부 ML 크레이트 없이 배열/루프만으로 forward pass를 직접 구현:
+
+- Conv1d(1→4채널, kernel=3, padding=1) + ReLU — 인코더
+- flatten + Linear(28→3) — latent 벡터
+- Linear(3→28) + ReLU, reshape + Conv1d(4→1, kernel=3, padding=1) — 디코더
+- 입력과 복원 결과의 MSE를 `ANOMALY_THRESHOLD`와 비교해 이상 여부 판정
+
+PyTorch `CadenceAutoencoder.forward()`와 연산 순서·flatten 방식(channel-major)을 동일하게 맞춰야 값이 일치하므로, 레이어 shape·padding 규칙을 정확히 대응시키는 게 핵심.
+
+## PIN 비교 + 인증 결과 피드백
+
+등록 PIN(4자리, `main.rs`의 `REGISTERED_PIN`)은 재학습 없이 바꿀 수 없는 구조라 PIN 변경 기능은 현재 스코프에서 제외. `#` 입력 완료 시:
+
+1. 입력 자릿수/값을 `REGISTERED_PIN`과 비교 (자릿수부터 다르면 즉시 오류)
+2. PIN이 맞으면 `model::is_anomalous()`로 리듬 판정
+3. 결과를 `AuthOutcome`(`Success` / `WrongPin` / `RhythmAnomaly`)으로 분기 — `defmt` 로그는 각각 다르게 남기되(추후 원인별 분석 대비), LED·부저 동작은 현재 `WrongPin`과 `RhythmAnomaly` 둘 다 동일한 "실패" 신호로 처리 (PIN 정답 + 리듬 이상을 하드 락아웃이 아닌 소프트 신호로 다루는 원래 설계 방향 유지)
+
+부저(GP11, PWM)는 낮은음·낮은 듀티비로 조용하게 울리도록 구성:
+- 성공: 도(C3, 131Hz) → 레(D3, 147Hz)
+- 실패(PIN 오류 또는 리듬 이상): 도(C3) 3회
+- 키 입력 중에는 소리 없음, `#` 완료 시점에만 재생
+
 ## 현재 상태
 
-전체 파이프라인(키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송 → `data/logger.py` CSV 로깅 → `train.py`/`evaluate.py` 학습·평가)이 실제 입력으로 검증됨.
+전체 파이프라인(키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송 → `data/logger.py` CSV 로깅 → `train.py`/`evaluate.py` 학습·평가 → 온디바이스 CNN 추론 → PIN 비교/부저 피드백)이 실제 입력으로 검증됨.
 
-1차 학습/평가 결과: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐(false accept) 비율 약 5% (1/19). 정상 샘플 추가 수집 진행 중.
+데이터셋 1차 fix: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐(false accept) 비율 약 5% (1/19)로 학습을 마무리하고, 이 결과로 나온 가중치를 `src/model.rs`에 반영함. 추가 데이터 수집/재학습은 추후 개선 과제로 보류.
 
 ## 다음 단계
 
-- 정상 샘플 추가 수집 (목표 70~100)
-- 재학습 및 재평가로 최종 임계값 확정
-- 학습된 Rust const 배열을 펌웨어에 반영, 온디바이스 추론(forward pass) 구현
+- WiFi AP 연결 (별도 태스크, 짧은 타임아웃으로 재연결 시도, `wifi_connected` 플래그)
+- WiFi 연결 시에만 간단한 DB로 인증 이벤트(문 열림/닫힘, PIN 정오, 리듬 이상 여부) 로깅 — 연결 안 되어 있어도 LED/부저 피드백은 그대로 동작해야 함
 - 잠금장치(서보/솔레노이드) 제어 연동
