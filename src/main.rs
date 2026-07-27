@@ -110,6 +110,7 @@ async fn main(spawner: Spawner) {
     let mut recording = false;
 
     loop {
+
         let scanned = scan_matrix(&mut row_pins, &col_pins).await;
         let now = Instant::now().as_millis();
 
@@ -123,6 +124,7 @@ async fn main(spawner: Spawner) {
                         &mut recording,
                         &mut press_ts,
                         &mut control,
+                        &mut uart_tx
                     )
                         .await;
                 }
@@ -150,20 +152,20 @@ async fn main(spawner: Spawner) {
         Timer::after(Duration::from_micros(200)).await;
     }
 }
-
 async fn handle_key(
     k: char,
     press_time: u64,
     recording: &mut bool,
     press_ts: &mut Vec<u64, MAX_DIGITS>,
     control: &mut cyw43::Control<'static>,
+    uart_tx: &mut UartTx<'static, embassy_rp::uart::Blocking>,
 ) {
     match k {
         '*' => {
-            // 새 녹음 시작 (녹음 중이었으면 버리고 재시작)
             press_ts.clear();
             *recording = true;
             control.gpio_set(0, true).await;
+            let _ = uart_tx.blocking_write(b"TEST\n");
         }
         '#' => {
             // release 시점에서 최종 처리 (메인 루프의 None 분기에서 처리됨)
