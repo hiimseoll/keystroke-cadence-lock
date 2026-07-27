@@ -1,6 +1,6 @@
 # keystroke-cadence-lock (RP2040 / embassy-rp)
 
-브랜치: `feat/data-collection-uart` (`feat/rp2040-embassy-port`에서 분기)
+브랜치: `feat/wifi-db-logging` (`feat/onboard-cnn-inference`에서 분기)
 
 PIN 입력 리듬을 학습해 인증에 활용하는 도어락 프로젝트. SAMD21 버전은 `setup/samd21-toolchain` 브랜치 참고. 이 문서는 RP2040 + embassy-rp 포팅 및 데이터 수집 진행 상황 기록.
 
@@ -8,9 +8,10 @@ PIN 입력 리듬을 학습해 인증에 활용하는 도어락 프로젝트. SA
 
 - 보드: Raspberry Pi Pico W
 - 칩: RP2040 (Cortex-M0+ 듀얼코어, 133MHz, 264KB SRAM, 외장 QSPI 플래시)
-- WiFi(CYW43439): 온보드 LED 제어용으로 사용 중. 향후 Firebase 로깅 확장 예정.
+- WiFi(CYW43439): 온보드 LED 제어 + AP 연결(WPA2) + 이벤트 로깅용
 - 키패드: 4x4 매트릭스, row=GP20/21/22/26, col=GP19/18/17/16
 - UART0 TX: GP0 (Jetson Nano 또는 USB-시리얼 변환기로 데이터 전송용)
+- 부저: GP11 (PWM_SLICE5 채널B), 인증 결과 피드백음 출력용
 
 ## 툴체인
 
@@ -22,6 +23,7 @@ PIN 입력 리듬을 학습해 인증에 활용하는 도어락 프로젝트. SA
 embassy-executor = { git = "https://github.com/embassy-rs/embassy.git", features = ["platform-cortex-m", "executor-thread", "defmt"] }
 embassy-rp = { git = "https://github.com/embassy-rs/embassy.git", features = ["rp2040", "boot2-w25q080", "time-driver", "defmt"] }
 embassy-time = { git = "https://github.com/embassy-rs/embassy.git", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-sync = { git = "https://github.com/embassy-rs/embassy.git" }
 cyw43 = { git = "https://github.com/embassy-rs/embassy.git", features = ["defmt"] }
 cyw43-pio = { git = "https://github.com/embassy-rs/embassy.git", features = ["defmt"] }
 cortex-m-rt = "0.7"
@@ -43,7 +45,7 @@ target = "thumbv6m-none-eabi"
 [target.thumbv6m-none-eabi]
 runner = "elf2uf2-rs -d"
 ```
-Pico W는 실제 Raspberry Pi Pico이므로 `elf2uf2-rs -d`가 그대로 동작 (BOOTSEL 버튼 누른 채로 연결 → `cargo run`).
+Pico W는 실제 Raspberry Pi Pico이므로 `elf2uf2-rs -d`가 그대로 동작 (BOOTSEL 버튼 누른 채로 연결 → `cargo run`). 이 러너는 UF2로 플래시만 할 뿐 RTT 로그를 받아오지 않으므로, `defmt::info!`/`warn!` 로그를 실시간으로 보려면 별도 디버그 프로브(피코프로브 등)와 `probe-rs run` 조합이 필요함.
 
 ### memory.x / build.rs
 SAMD21과 달리 RP2040은 플래시 앞부분에 2단계 부트로더(BOOT2) 영역이 필요:
@@ -92,6 +94,12 @@ BOOT2 바이너리 자체는 `embassy-rp`의 `boot2-w25q080` feature가 제공. 
 - **디버깅 순서**: (1) `logger.py`가 파싱 실패 시에도 반드시 에러 메시지를 출력하도록 되어 있어서, 그마저도 안 뜨면 파이썬 쪽 문제가 아니라 "애초에 바이트가 안 옴"으로 결론. (2) 키패드 로직 다 빼고 무조건 일정 주기로 전송하는 최소 테스트 코드로 UART 자체만 격리 검증.
 - **원인**: Pico W GP0(UART0 TX)를 Jetson 헤더의 반대쪽 핀에 잘못 연결. 물리적 핀 위치 착오였음 — "GPIO 번호"와 "헤더 물리적 위치"가 다를 수 있다는 점 주의.
 
+### GCP 방화벽 규칙이 만들어졌는데 적용이 안 됨
+- **증상**: VPC network → 방화벽에 `tcp:8080` 인그레스 허용 규칙을 만들었는데도 외부에서 접속하면 curl이 응답 없이 멈춤(즉시 거부가 아니라 무응답 — 패킷이 조용히 드롭된다는 신호).
+- **원인**: GCP 방화벽 규칙은 인스턴스가 아니라 VPC 네트워크 단위로 존재하고, 실제 적용 여부는 규칙의 `network`와 `targets`(대상 태그) 매칭으로만 결정됨. 문제의 규칙은 대상이 "모든 인스턴스"가 아니라 특정 네트워크 태그(`http`)로 좁혀져 있었는데, 정작 인스턴스엔 그 태그가 없어서 매칭이 안 됐던 것.
+- **디버깅 방법**: VM 인스턴스의 네트워크 인터페이스 상세 화면 → "정책 보기" 탭에서 "이 NIC에 실제로 적용되는 규칙" 목록을 보면, 문제의 규칙이 아예 안 보여서 바로 확인 가능.
+- **해결**: 규칙의 대상을 "네트워크의 모든 인스턴스"로 변경 (또는 인스턴스에 해당 네트워크 태그를 추가).
+
 ## 데이터 수집 프로토콜
 
 ### 키 매핑 (물리 배치: S1~4 / S5~8 / S9~12 / S13~16, 각 행 4개)
@@ -116,7 +124,7 @@ S1, S2, S3, S4는 미사용.
 ### 입력 구분 방식
 - `*` 입력 시: 온보드 LED ON, 타이밍 버퍼 초기화하고 녹음 시작
 - 녹음 중 숫자 키: press/release 타임스탬프 기록
-- `#` 입력 시: 지금까지 모은 타이밍으로 dwell/interval 계산 → UART 전송 → LED OFF → 버퍼 초기화
+- `#` 입력 시: 지금까지 모은 타이밍으로 dwell/interval 계산 → UART 전송 → PIN/리듬 판정 → LED·부저 피드백 → 버퍼 초기화
 - 녹음 중 `*`를 다시 누르면: 지금까지 모은 거 버리고 처음부터 재시작 (오타 시 별도 취소 키 없이 재입력으로 처리)
 
 ### UART 전송 포맷 (GP0, 115200bps 기본)
@@ -148,15 +156,73 @@ S1, S2, S3, S4는 미사용.
 - 체크포인트를 불러와 정상 샘플 및 `mimic_samples*.csv` 각 파일에 대해 재평가
 - 샘플별 복원오차와 통과/거부 여부, 파일(사람)별 요약, 전체 합산 오탐(false accept) 비율 출력
 
+## 온디바이스 추론 (src/model.rs)
+
+`data/train.py`가 출력한 Rust `const` 배열(정규화 파라미터, 임계값, 레이어별 가중치)을 그대로 붙여넣은 순수 연산 모듈. `no_std` 환경이라 외부 ML 크레이트 없이 배열/루프만으로 forward pass를 직접 구현:
+
+- Conv1d(1→4채널, kernel=3, padding=1) + ReLU — 인코더
+- flatten + Linear(28→3) — latent 벡터
+- Linear(3→28) + ReLU, reshape + Conv1d(4→1, kernel=3, padding=1) — 디코더
+- 입력과 복원 결과의 MSE를 `ANOMALY_THRESHOLD`와 비교해 이상 여부 판정
+
+PyTorch `CadenceAutoencoder.forward()`와 연산 순서·flatten 방식(channel-major)을 동일하게 맞춰야 값이 일치하므로, 레이어 shape·padding 규칙을 정확히 대응시키는 게 핵심.
+
+## PIN 비교 + 인증 결과 피드백
+
+등록 PIN(4자리, `main.rs`의 `REGISTERED_PIN`)은 재학습 없이 바꿀 수 없는 구조라 PIN 변경 기능은 현재 스코프에서 제외. `#` 입력 완료 시:
+
+1. 입력 자릿수/값을 `REGISTERED_PIN`과 비교 (자릿수부터 다르면 즉시 오류)
+2. PIN이 맞으면 `model::is_anomalous()`로 리듬 판정
+3. 결과를 `AuthOutcome`(`Success` / `WrongPin` / `RhythmAnomaly`)으로 분기 — `defmt` 로그는 각각 다르게 남기되(추후 원인별 분석 대비), LED·부저 동작은 현재 `WrongPin`과 `RhythmAnomaly` 둘 다 동일한 "실패" 신호로 처리 (PIN 정답 + 리듬 이상을 하드 락아웃이 아닌 소프트 신호로 다루는 원래 설계 방향 유지)
+
+부저(GP11, PWM)는 낮은음·낮은 듀티비로 조용하게 울리도록 구성:
+- 성공: 도(C3, 131Hz) → 솔(G3, 196Hz)
+- 실패(PIN 오류 또는 리듬 이상): 도(C3) 3회
+- 키 입력 중에는 소리 없음, `#` 완료 시점에만 재생
+
+## WiFi 연결 + 이벤트 로깅
+
+### 펌웨어: Control 공유 + 재연결 태스크
+`cyw43::Control`은 LED 제어(메인 루프)와 AP 접속(`join`, WiFi 태스크)에서 동시에 필요해서, `embassy_sync::mutex::Mutex<NoopRawMutex, cyw43::Control>`로 감싸 `&'static` 참조를 양쪽에 공유. 단일 executor 구조라 `NoopRawMutex`(경합 없는 협조적 락)로 충분.
+
+`wifi_task`는 짧은 주기(5초)로 돌면서 `WIFI_CONNECTED` 플래그(`AtomicBool`)가 `false`일 때만 `join()` 시도. 이미 연결된 상태에서 불필요한 재접속 시도로 인한 순간 끊김을 피하기 위함이지만, 반대로 "연결된 줄 알았는데 조용히 끊긴 경우"는 아직 감지 못 함 — embassy-net으로 IP/링크 상태까지 다룰 때 보완 예정.
+
+연결 성공 시 `defmt::info!` 로그(프로브 있을 때만 확인 가능)와 별개로, 온보드 LED를 짧게 2번 깜빡여 프로브 없이도 눈으로 연결 확인 가능하게 함.
+
+`#` 완료 처리(`AuthOutcome` match) 안에서 `WIFI_CONNECTED`가 `true`일 때만 `log_if_connected()` 호출 — WiFi 미연결이어도 LED/부저 피드백은 항상 그대로 동작하고, DB 로깅만 건너뜀. 현재 `log_if_connected`는 실제 전송 대신 `defmt` 로그로 자리만 잡아둔 상태 (다음 단계에서 embassy-net + HTTP 클라이언트로 실제 전송하도록 교체 예정).
+
+### 서버: GCP CentOS + SQLite + 경량 HTTP 서버
+GCP free tier(e2-micro, CentOS Stream 10) 인스턴스에 인증 이벤트 로그용 SQLite DB와 이를 받는 HTTP 서버를 구축:
+
+- **DB 스키마** (`~/keystroke-cadence-lock/data/events.db`):
+  ```sql
+  CREATE TABLE auth_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      lock_unlocked INTEGER NOT NULL CHECK (lock_unlocked IN (0,1)),
+      wrong_pin INTEGER NOT NULL CHECK (wrong_pin IN (0,1)),
+      wrong_rhythm INTEGER NOT NULL CHECK (wrong_rhythm IN (0,1)),
+      reconstruction_error REAL,
+      retry_count INTEGER NOT NULL DEFAULT 0
+  );
+  ```
+  타임스탬프는 Pico W에 RTC/NTP가 없어 서버가 이벤트를 받은 시각 기준으로 기록. `retry_count`는 아직 펌웨어에서 측정 안 함 (컬럼만 미리 준비, 기본값 0).
+- **HTTP 서버** (`~/keystroke-cadence-lock/server.py`): 외부 의존성 없이 Python stdlib(`http.server`, `sqlite3`, `json`)만 사용. `POST /events`로 JSON 받아서 위 스키마 그대로 insert.
+- **상시 구동**: systemd 서비스(`keystroke-lock-server.service`)로 등록, 부팅 시 자동 시작 + 비정상 종료 시 재시작.
+- **방화벽**: GCP VPC 방화벽(콘솔) + CentOS `firewalld` 양쪽 다 `tcp:8080` 인그레스 허용 필요. GCP 방화벽 규칙 트러블슈팅은 위 트러블슈팅 기록 참고.
+
+curl로 외부 → GCP 방화벽 → firewalld → systemd 서비스 → SQLite insert까지 전체 경로 검증 완료.
+
 ## 현재 상태
 
-전체 파이프라인(키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송 → `data/logger.py` CSV 로깅 → `train.py`/`evaluate.py` 학습·평가)이 실제 입력으로 검증됨.
+전체 파이프라인(키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송 → `data/logger.py` CSV 로깅 → `train.py`/`evaluate.py` 학습·평가 → 온디바이스 CNN 추론 → PIN 비교/부저 피드백 → WiFi AP 연결)이 실제 입력으로 검증됨.
 
-1차 학습/평가 결과: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐(false accept) 비율 약 5% (1/19). 정상 샘플 추가 수집 진행 중.
+데이터셋 1차 fix: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐(false accept) 비율 약 5% (1/19)로 학습을 마무리하고, 이 결과로 나온 가중치를 `src/model.rs`에 반영함. 추가 데이터 수집/재학습은 추후 개선 과제로 보류.
+
+WiFi AP 연결(join) 및 로깅 서버 인프라(SQLite + HTTP 서버 + systemd + 방화벽)까지 실기/서버 양쪽 다 동작 확인 완료. 펌웨어에서 서버로 실제 HTTP POST를 보내는 부분만 남음.
 
 ## 다음 단계
 
-- 정상 샘플 추가 수집 (목표 70~100)
-- 재학습 및 재평가로 최종 임계값 확정
-- 학습된 Rust const 배열을 펌웨어에 반영, 온디바이스 추론(forward pass) 구현
+- 펌웨어에 embassy-net 스택 추가 (DHCP로 IP 획득) + 최소 HTTP 클라이언트 구현
+- `log_if_connected()`를 실제 `POST http://<서버IP>:8080/events` 호출로 교체 (스키마에 맞춰 `lock_unlocked`/`wrong_pin`/`wrong_rhythm`/`reconstruction_error`/`retry_count` JSON 전송)
 - 잠금장치(서보/솔레노이드) 제어 연동
