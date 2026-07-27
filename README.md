@@ -129,22 +129,34 @@ S1, S2, S3, S4는 미사용.
 `data/logger.py` — Jetson Nano 40핀 헤더 UART(`/dev/ttyTHS1`)로 직결, pyserial로 라인 읽어서 CSV에 append. 컬럼: `timestamp, digit_count, dwell1..N, interval1..N-1` (가변 길이 대응). 헤더 행은 `timestamp, digit_count`만 명시 (나머지는 값 개수로 판단). Jetson Nano 없이 노트북에서 테스트할 땐 `--port /dev/ttyUSB0` 등으로 USB-시리얼 변환기 사용.
 
 ### 수집 절차
-- 하루에 몰아서 X, 최소 4~5일에 걸쳐 하루 8~10회, 조건(아침/저녁, 급함/여유) 섞기
-- 목표 40~50 정상 샘플 → `data/normal_samples.csv`
-- 공격자(모방) 샘플: 지인 2~3명, PIN 노출 후 모방 입력 5~10회 → `data/mimic_samples.csv` (학습에 사용 안 함, 임계값 검증 전용)
+- 하루에 몰아서 X, 여러 날에 걸쳐 하루 8~10회, 조건(아침/저녁, 급함/여유) 섞기
+- 목표 정상 샘플 70~100 (validation 세트 크기 확보를 위해 40~50에서 상향) → `data/normal_samples.csv`
+- 모방 샘플: 타인 2~3명, PIN 노출 후 모방 입력 5~10회씩. 사람별로 `mimic_samples1.csv`, `mimic_samples2.csv` 식으로 파일 분리 저장 (evaluate.py가 `mimic_samples*.csv` 패턴을 자동 인식). 본인이 직접 재입력한 데이터는 모방이 아니라 정상 데이터이므로 `normal_samples.csv`에 포함.
+
+## 학습 및 평가 (data/train.py, data/evaluate.py)
+
+### train.py
+- CSV에서 최빈 digit_count만 사용, 나머지 자릿수 세션 제외
+- 물리적으로 불가능한 값(0~15000ms 범위 밖) 및 세션 총 소요시간이 중앙값의 2.5배를 넘는 이상치 제외
+- train/val 분리 후 train 데이터 기준으로 z-score 정규화 파라미터 계산 (val 데이터 누출 방지)
+- raw 값에 ±7ms 지터를 더해 augmentation
+- 1D-CNN 오토인코더(Conv1d 인코더 → latent → Conv1d 디코더) 학습, early stopping 적용
+- validation 복원오차의 95th percentile을 임계값으로 사용
+- 학습 결과를 `model_checkpoint.pt`로 저장하고, 가중치/정규화 파라미터/임계값을 Rust `const` 배열 형태로 출력 (펌웨어에 직접 삽입 가능)
+
+### evaluate.py
+- 체크포인트를 불러와 정상 샘플 및 `mimic_samples*.csv` 각 파일에 대해 재평가
+- 샘플별 복원오차와 통과/거부 여부, 파일(사람)별 요약, 전체 합산 오탐(false accept) 비율 출력
 
 ## 현재 상태
 
-**전체 파이프라인 실물 검증 완료**: 키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송(Pico W GP0 → Jetson Nano `/dev/ttyTHS1` 직결) → `data/logger.py` CSV 로깅까지 실제 입력으로 확인됨.
+전체 파이프라인(키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송 → `data/logger.py` CSV 로깅 → `train.py`/`evaluate.py` 학습·평가)이 실제 입력으로 검증됨.
 
-검증 예시 (PIN "123", '1'을 약 3초간 길게 누름):
-```
-2026-07-27T06:42:11,3,2855,155,193,3246,505
-```
-→ digit_count=3, dwell=[2855,155,193]ms, interval=[3246,505]ms — 실제 입력 패턴과 정확히 일치.
+1차 학습/평가 결과: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐(false accept) 비율 약 5% (1/19). 정상 샘플 추가 수집 진행 중.
 
 ## 다음 단계
 
-- 실제 데이터 수집 시작 (본인 PIN 입력, 하루 8~10회 × 4~5일에 걸쳐 40~50 샘플 목표 — 위 "수집 절차" 참고)
-- 수집 진행하면서 오타/이상치 세션 육안 확인 후 제외
-- 목표 샘플 수 도달하면 Jetson Nano에서 1D-CNN 오토인코더 학습 단계로 이동
+- 정상 샘플 추가 수집 (목표 70~100)
+- 재학습 및 재평가로 최종 임계값 확정
+- 학습된 Rust const 배열을 펌웨어에 반영, 온디바이스 추론(forward pass) 구현
+- 잠금장치(서보/솔레노이드) 제어 연동
