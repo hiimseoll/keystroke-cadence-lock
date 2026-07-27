@@ -9,6 +9,7 @@
 
 mod model;
 
+
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43::{aligned_bytes, JoinOptions};
