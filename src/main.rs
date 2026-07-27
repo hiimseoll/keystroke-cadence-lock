@@ -1,4 +1,3 @@
-
 /*
     Author: hiimseoll
     Date: 2026.07.27.
@@ -17,6 +16,7 @@ use embassy_executor::Spawner;
 use embassy_rp::gpio::{Input, Level, Output, Pull};
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, PIO0};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
+use embassy_rp::pwm::{Config as PwmConfig, Pwm};
 use embassy_rp::uart::{Config as UartConfig, UartTx};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_time::{Duration, Instant, Timer};
@@ -47,6 +47,19 @@ const KEYMAP: [[char; COLS]; ROWS] = [
     ['2', '5', '8', '0'],
     ['1', '4', '7', '*'],
 ];
+
+// TODO: 실제 등록한 4자리 PIN으로 교체
+const REGISTERED_PIN: [u8; 4] = [1, 2, 2, 1];
+
+const NOTE_C3_HZ: u32 = 131; // 도
+const NOTE_D3_HZ: u32 = 196; // 솔
+
+enum AuthOutcome {
+    Empty,
+    Success,
+    WrongPin,
+    RhythmAnomaly(f32),
+}
 
 #[embassy_executor::task]
 async fn cyw43_task(
@@ -89,6 +102,9 @@ async fn main(spawner: Spawner) {
 
     let mut uart_tx = UartTx::new_blocking(p.UART0, p.PIN_0, UartConfig::default());
 
+    // --- 부저 (GP11 = PWM_SLICE5 채널B) ---
+    let mut buzzer = Pwm::new_output_b(p.PWM_SLICE5, p.PIN_11, PwmConfig::default());
+
     // --- 키패드 ---
     let mut row_pins = [
         Output::new(p.PIN_20, Level::Low),
@@ -105,6 +121,7 @@ async fn main(spawner: Spawner) {
 
     let mut press_ts: Vec<u64, MAX_DIGITS> = Vec::new();
     let mut release_ts: Vec<u64, MAX_DIGITS> = Vec::new();
+    let mut digits: Vec<u8, MAX_DIGITS> = Vec::new();
 
     let mut last_key: Option<char> = None;
     let mut candidate_key: Option<char> = None;
@@ -125,6 +142,7 @@ async fn main(spawner: Spawner) {
                         candidate_since,
                         &mut recording,
                         &mut press_ts,
+                        &mut digits,
                         &mut control,
                         &mut uart_tx
                     )
@@ -141,18 +159,31 @@ async fn main(spawner: Spawner) {
                         let _ = release_ts.push(now);
                     }
                     if k == '#' && recording {
-                        let verdict = send_and_reset(&mut press_ts, &mut release_ts, &mut uart_tx).await;
+                        let outcome = send_and_reset(
+                            &mut press_ts,
+                            &mut release_ts,
+                            &mut digits,
+                            &mut uart_tx,
+                        )
+                            .await;
                         recording = false;
-                        match verdict {
-                            Some((true, error)) => {
+                        match outcome {
+                            AuthOutcome::Success => {
+                                defmt::info!("access granted");
+                                control.gpio_set(0, false).await;
+                                play_success_tone(&mut buzzer).await;
+                            }
+                            AuthOutcome::WrongPin => {
+                                defmt::warn!("PIN mismatch");
+                                blink_anomaly(&mut control).await;
+                                play_fail_tone(&mut buzzer).await;
+                            }
+                            AuthOutcome::RhythmAnomaly(error) => {
                                 defmt::warn!("cadence anomaly, reconstruction error = {}", error);
                                 blink_anomaly(&mut control).await;
+                                play_fail_tone(&mut buzzer).await;
                             }
-                            Some((false, error)) => {
-                                defmt::info!("cadence ok, reconstruction error = {}", error);
-                                control.gpio_set(0, false).await;
-                            }
-                            None => {
+                            AuthOutcome::Empty => {
                                 control.gpio_set(0, false).await;
                             }
                         }
@@ -166,17 +197,20 @@ async fn main(spawner: Spawner) {
         Timer::after(Duration::from_micros(200)).await;
     }
 }
+
 async fn handle_key(
     k: char,
     press_time: u64,
     recording: &mut bool,
     press_ts: &mut Vec<u64, MAX_DIGITS>,
+    digits: &mut Vec<u8, MAX_DIGITS>,
     control: &mut cyw43::Control<'static>,
     uart_tx: &mut UartTx<'static, embassy_rp::uart::Blocking>,
 ) {
     match k {
         '*' => {
             press_ts.clear();
+            digits.clear();
             *recording = true;
             control.gpio_set(0, true).await;
             let _ = uart_tx.blocking_write(b"TEST\n");
@@ -188,6 +222,9 @@ async fn handle_key(
             if !press_ts.is_full() {
                 let _ = press_ts.push(press_time);
             }
+            if !digits.is_full() {
+                let _ = digits.push(c as u8 - b'0');
+            }
         }
         _ => {
             // UNUSED 키 등은 무시
@@ -198,13 +235,15 @@ async fn handle_key(
 async fn send_and_reset(
     press_ts: &mut Vec<u64, MAX_DIGITS>,
     release_ts: &mut Vec<u64, MAX_DIGITS>,
+    digits: &mut Vec<u8, MAX_DIGITS>,
     uart_tx: &mut UartTx<'static, embassy_rp::uart::Blocking>,
-) -> Option<(bool, f32)> {
+) -> AuthOutcome {
     let n = press_ts.len().min(release_ts.len());
     if n == 0 {
         press_ts.clear();
         release_ts.clear();
-        return None;
+        digits.clear();
+        return AuthOutcome::Empty;
     }
 
     let mut line: String<256> = String::new();
@@ -225,8 +264,14 @@ async fn send_and_reset(
     let _ = line.push('\n');
     let _ = uart_tx.blocking_write(line.as_bytes());
 
-    // 등록된 PIN은 4자리 고정(모델도 그 기준으로 학습됨) — 그 외 자릿수는 로깅만 하고 추론은 건너뜀.
-    let verdict = if n == 4 {
+    // 등록된 PIN은 4자리 고정 — 자릿수부터 다르면 바로 오류 처리.
+    let pin_ok = n == 4
+        && digits.len() == 4
+        && (0..4).all(|i| digits[i] == REGISTERED_PIN[i]);
+
+    let outcome = if !pin_ok {
+        AuthOutcome::WrongPin
+    } else {
         let mut raw = [0f32; model::FEATURE_LEN];
         for i in 0..4 {
             raw[i] = dwells[i] as f32;
@@ -234,14 +279,18 @@ async fn send_and_reset(
         for i in 0..3 {
             raw[4 + i] = intervals[i] as f32;
         }
-        Some(model::is_anomalous(&raw))
-    } else {
-        None
+        let (anomalous, error) = model::is_anomalous(&raw);
+        if anomalous {
+            AuthOutcome::RhythmAnomaly(error)
+        } else {
+            AuthOutcome::Success
+        }
     };
 
     press_ts.clear();
     release_ts.clear();
-    verdict
+    digits.clear();
+    outcome
 }
 
 async fn blink_anomaly(control: &mut cyw43::Control<'static>) {
@@ -250,6 +299,38 @@ async fn blink_anomaly(control: &mut cyw43::Control<'static>) {
         Timer::after(Duration::from_millis(100)).await;
         control.gpio_set(0, false).await;
         Timer::after(Duration::from_millis(100)).await;
+    }
+}
+
+fn tone_config(freq_hz: u32) -> PwmConfig {
+    let clock_freq_hz = embassy_rp::clocks::clk_sys_freq();
+    let divider: u8 = 125;
+    let top = (clock_freq_hz / (freq_hz * divider as u32)).saturating_sub(1) as u16;
+    let mut c = PwmConfig::default();
+    c.divider = divider.into();
+    c.top = top;
+    c.compare_b = top / 8; // 낮은 듀티비 = 조용한 음량
+    c
+}
+
+async fn play_tone(buzzer: &mut Pwm<'static>, freq_hz: u32, duration_ms: u64) {
+    let cfg = tone_config(freq_hz);
+    buzzer.set_config(&cfg);
+    Timer::after(Duration::from_millis(duration_ms)).await;
+    let mut off = cfg.clone();
+    off.compare_b = 0;
+    buzzer.set_config(&off);
+    Timer::after(Duration::from_millis(30)).await;
+}
+
+async fn play_success_tone(buzzer: &mut Pwm<'static>) {
+    play_tone(buzzer, NOTE_C3_HZ, 120).await;
+    play_tone(buzzer, NOTE_D3_HZ, 160).await;
+}
+
+async fn play_fail_tone(buzzer: &mut Pwm<'static>) {
+    for _ in 0..3 {
+        play_tone(buzzer, NOTE_C3_HZ, 90).await;
     }
 }
 
@@ -274,4 +355,3 @@ async fn scan_matrix(
         row.set_low();
     }
     None
-}
