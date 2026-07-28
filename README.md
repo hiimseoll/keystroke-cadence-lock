@@ -166,21 +166,23 @@ PyTorch `CadenceAutoencoder.forward()`와 연산 순서·flatten 방식(channel-
 
 1. 입력 자릿수/값을 `REGISTERED_PIN`과 비교 (자릿수부터 다르면 즉시 오류)
 2. PIN이 맞으면 `model::is_anomalous()`로 리듬 판정
-3. 결과를 `AuthOutcome`(`Success` / `WrongPin` / `RhythmAnomaly`)으로 분기한다. `defmt` 로그는 각각 다르게 남기지만(추후 원인별 분석 대비), LED·부저 동작은 현재 `WrongPin`과 `RhythmAnomaly` 둘 다 동일한 "실패" 신호로 처리한다 (PIN 정답 + 리듬 이상을 하드 락아웃이 아닌 소프트 신호로 다루는 설계 방향)
+3. 결과를 `AuthOutcome`(`Success` / `WrongPin` / `RhythmAnomaly`)으로 분기한다.
+
+**PIN이 하드 게이트, 리듬은 소프트 신호(duress detection)라는 게 이 프로젝트의 핵심 설계 방향이다.** `WrongPin`만 실제로 문을 거부하고 재시도 횟수를 차감한다. `RhythmAnomaly`(PIN은 맞았는데 리듬만 다른 경우)는 `Success`와 똑같이 문을 열어주고 재시도 횟수도 5로 리셋한다 — LED·부저·OLED 전부 정상 성공과 완전히 동일하게 동작한다(`grant_access` 공용 함수). 차이는 서버에만 조용히 남는다: `wrong_rhythm=1`로 로깅되고 ntfy로 알림이 간다. 강요당한 상황에서 문을 거부하면 위험이 커질 수 있고, 리듬 불일치를 겉으로 드러내면 옆에서 지켜보는 사람이 눈치챌 수 있어서, 이 두 가지가 겉으로 티가 나면 안 된다는 게 이 설계의 전제다.
 
 부저(GP11, PWM)는 낮은음, 낮은 듀티비로 조용하게 울리도록 구성한다:
-- 성공: 도(C3, 131Hz) → 솔(G3, 196Hz)
-- 실패(PIN 오류 또는 리듬 이상): 도(C3) 3회
+- 성공(`Success`/`RhythmAnomaly` 공통): 도(C3, 131Hz) → 솔(G3, 196Hz)
+- 실패(`WrongPin`만): 도(C3) 3회
 - 키 입력 중에는 소리 없음, `#` 완료 시점에만 재생
 
 ### 재시도 제한 및 잠금 (LockoutState)
 
-브루트포스 방지를 위해 연속 실패 횟수를 추적한다 (`types::LockoutState`, `MAX_RETRIES = 5`):
+브루트포스 방지를 위해 연속 PIN 실패 횟수를 추적한다 (`types::LockoutState`, `MAX_RETRIES = 5`):
 
-- 실패(`WrongPin` 또는 `RhythmAnomaly`) 시 `retries_left`를 1씩 차감
+- `WrongPin`일 때만 `retries_left`를 1씩 차감 (`RhythmAnomaly`는 문이 열리므로 차감하지 않음)
 - `retries_left`가 0이 되면 LOCKED 상태로 전환, 30초(`LOCKOUT_SECS`) 카운트다운을 블로킹 루프로 실행 — 이 동안 메인 루프가 키패드 스캔 자체를 멈추므로 모든 입력이 자동으로 무시된다 (WiFi/서버 태스크는 별도 태스크라 영향 없음)
 - 카운트다운 종료 시 `retries_left`를 5로 리셋하고 READY로 복귀
-- 인증 성공 시에도 `retries_left`를 5로 즉시 리셋 (연속 실패만 카운트)
+- `Success`/`RhythmAnomaly`(문이 열리는 모든 경우)는 `retries_left`를 5로 즉시 리셋
 
 ## OLED UI (src/oled.rs)
 

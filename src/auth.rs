@@ -41,14 +41,13 @@ pub async fn handle_submit<DI>(
     match outcome {
         AuthOutcome::Success => {
             defmt::info!("access granted");
-            control.lock().await.gpio_set(0, false).await;
-            play_success_tone(buzzer).await;
-            lockout.retries_left = MAX_RETRIES;
-            log_event(stack, true, false, false, None, lockout.retries_left).await;
-
-            let wifi = WIFI_CONNECTED.load(Ordering::Relaxed);
-            let _ = oled::render_screen(display, "AUTH SUCCESS", "retry left", lockout.retries_left, wifi, 0);
-            Timer::after(Duration::from_secs(RESULT_DISPLAY_SECS)).await;
+            grant_access(control, buzzer, stack, display, lockout, false, None).await;
+        }
+        AuthOutcome::RhythmAnomaly(error) => {
+            // PIN은 맞았으므로 문은 그대로 연다. 리듬만 다르므로 duress 신호로서
+            // 성공과 동일하게 보이도록 하고, DB에만 wrong_rhythm=1로 조용히 남긴다.
+            defmt::warn!("rhythm anomaly but PIN correct, opening (duress log), error = {}", error);
+            grant_access(control, buzzer, stack, display, lockout, true, Some(error)).await;
         }
         AuthOutcome::WrongPin => {
             defmt::warn!("PIN mismatch");
@@ -58,14 +57,6 @@ pub async fn handle_submit<DI>(
             log_event(stack, false, true, false, None, lockout.retries_left).await;
             show_failure(display, lockout).await;
         }
-        AuthOutcome::RhythmAnomaly(error) => {
-            defmt::warn!("cadence anomaly, reconstruction error = {}", error);
-            blink_anomaly(control).await;
-            play_fail_tone(buzzer).await;
-            lockout.retries_left = lockout.retries_left.saturating_sub(1);
-            log_event(stack, false, false, true, Some(error), lockout.retries_left).await;
-            show_failure(display, lockout).await;
-        }
         AuthOutcome::Empty => {
             control.lock().await.gpio_set(0, false).await;
         }
@@ -73,6 +64,29 @@ pub async fn handle_submit<DI>(
 
     let wifi = WIFI_CONNECTED.load(Ordering::Relaxed);
     let _ = oled::render_screen(display, "READY", "retry left", lockout.retries_left, wifi, 0);
+}
+
+/// PIN이 맞아 문을 여는 공통 처리 (정상 성공 / 리듬만 다른 duress 케이스 공용).
+/// LED·부저·OLED는 항상 성공으로 보이고, `wrong_rhythm`/`error`만 로그에 차이를 남긴다.
+async fn grant_access<DI>(
+    control: &'static SharedControl,
+    buzzer: &mut Pwm<'static>,
+    stack: Stack<'static>,
+    display: &mut Oled<DI>,
+    lockout: &mut LockoutState,
+    wrong_rhythm: bool,
+    error: Option<f32>,
+) where
+    DI: WriteOnlyDataCommand,
+{
+    control.lock().await.gpio_set(0, false).await;
+    play_success_tone(buzzer).await;
+    lockout.retries_left = MAX_RETRIES;
+    log_event(stack, true, false, wrong_rhythm, error, lockout.retries_left).await;
+
+    let wifi = WIFI_CONNECTED.load(Ordering::Relaxed);
+    let _ = oled::render_screen(display, "AUTH SUCCESS", "retry left", lockout.retries_left, wifi, 0);
+    Timer::after(Duration::from_secs(RESULT_DISPLAY_SECS)).await;
 }
 
 /// 실패 결과 표시: 남은 횟수 > 0이면 짧게 보여주고, 0이면 잠금 카운트다운(입력 무시) 후 리셋.
