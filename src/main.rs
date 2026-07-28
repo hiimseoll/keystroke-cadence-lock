@@ -35,10 +35,11 @@ use {defmt_rtt as _, panic_probe as _};
 use display_interface_spi::SPIInterface;
 use embassy_rp::spi::{Config as SpiConfig, Spi};
 use embedded_hal_bus::spi::ExclusiveDevice;
+use core::sync::atomic::Ordering;
 
 use auth::handle_submit;
 use keypad::{handle_key, scan_matrix};
-use types::{SharedControl, DEBOUNCE_MS, MAX_DIGITS};
+use types::{LockoutState, SharedControl, DEBOUNCE_MS, MAX_DIGITS, WIFI_CONNECTED};
 use wifi::{cyw43_task, net_task, wifi_task};
 
 bind_interrupts!(struct Irqs {
@@ -113,7 +114,9 @@ async fn main(spawner: Spawner) {
     let spi_dev = ExclusiveDevice::new_no_delay(spi, oled_cs).unwrap();
     let oled_interface = SPIInterface::new(spi_dev, oled_dc);
     let mut display = oled::init_display(oled_interface).unwrap();
-    oled::render_lines(&mut display, "keystroke-cadence", "OLED ready").unwrap();
+    let mut lockout = LockoutState::new();
+    let mut last_wifi_shown = false;
+    let _ = oled::render_screen(&mut display, "READY", "retry left", lockout.retries_left, false, 0);
 
     // --- 키패드 ---
     let mut row_pins = [
@@ -154,6 +157,8 @@ async fn main(spawner: Spawner) {
                         &mut digits,
                         control,
                         &mut uart_tx,
+                        &mut display,
+                        &lockout,
                     )
                         .await;
                 }
@@ -176,6 +181,8 @@ async fn main(spawner: Spawner) {
                             control,
                             &mut buzzer,
                             stack,
+                            &mut display,
+                            &mut lockout,
                         )
                             .await;
                         recording = false;
@@ -183,6 +190,14 @@ async fn main(spawner: Spawner) {
                 }
                 last_key = None;
                 candidate_key = None;
+            }
+        }
+
+        if !recording {
+            let wifi_now = WIFI_CONNECTED.load(Ordering::Relaxed);
+            if wifi_now != last_wifi_shown {
+                last_wifi_shown = wifi_now;
+                let _ = oled::render_screen(&mut display, "READY", "retry left", lockout.retries_left, wifi_now, 0);
             }
         }
 

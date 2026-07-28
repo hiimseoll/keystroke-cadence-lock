@@ -37,6 +37,23 @@ pub enum AuthOutcome {
     RhythmAnomaly(f32),
 }
 
+// --- 재시도 제한 / 잠금 ---
+pub const MAX_RETRIES: u8 = 5;
+pub const RESULT_DISPLAY_SECS: u64 = 3;
+pub const LOCKOUT_SECS: u64 = 30;
+
+pub struct LockoutState {
+    pub retries_left: u8,
+}
+
+impl LockoutState {
+    pub const fn new() -> Self {
+        Self {
+            retries_left: MAX_RETRIES,
+        }
+    }
+}
+
 // --- 부저 ---
 pub const NOTE_C3_HZ: u32 = 131; // 도
 pub const NOTE_D3_HZ: u32 = 196; // 솔

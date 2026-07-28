@@ -3,10 +3,12 @@
     Date: 2026.07.28.
  */
 
-//! PIN/리듬 판정 및 인증 결과에 따른 LED/부저/서버 로깅 처리.
+//! PIN/리듬 판정 및 인증 결과에 따른 LED/부저/OLED/서버 로깅 처리.
 
 use core::fmt::Write as _;
+use core::sync::atomic::Ordering;
 
+use display_interface::WriteOnlyDataCommand;
 use embassy_net::Stack;
 use embassy_rp::pwm::Pwm;
 use embassy_rp::uart::UartTx;
@@ -15,10 +17,14 @@ use heapless::{String, Vec};
 
 use crate::buzzer::{play_fail_tone, play_success_tone};
 use crate::model;
-use crate::types::{AuthOutcome, SharedControl, MAX_DIGITS, REGISTERED_PIN};
+use crate::oled::{self, Oled};
+use crate::types::{
+    AuthOutcome, LockoutState, SharedControl, LOCKOUT_SECS, MAX_DIGITS, MAX_RETRIES,
+    REGISTERED_PIN, RESULT_DISPLAY_SECS, WIFI_CONNECTED,
+};
 use crate::wifi::log_event;
 
-pub async fn handle_submit(
+pub async fn handle_submit<DI>(
     press_ts: &mut Vec<u64, MAX_DIGITS>,
     release_ts: &mut Vec<u64, MAX_DIGITS>,
     digits: &mut Vec<u8, MAX_DIGITS>,
@@ -26,7 +32,11 @@ pub async fn handle_submit(
     control: &'static SharedControl,
     buzzer: &mut Pwm<'static>,
     stack: Stack<'static>,
-) {
+    display: &mut Oled<DI>,
+    lockout: &mut LockoutState,
+) where
+    DI: WriteOnlyDataCommand,
+{
     let outcome = send_and_reset(press_ts, release_ts, digits, uart_tx).await;
     match outcome {
         AuthOutcome::Success => {
@@ -34,22 +44,53 @@ pub async fn handle_submit(
             control.lock().await.gpio_set(0, false).await;
             play_success_tone(buzzer).await;
             log_event(stack, true, false, false, None).await;
+            lockout.retries_left = MAX_RETRIES;
+
+            let wifi = WIFI_CONNECTED.load(Ordering::Relaxed);
+            let _ = oled::render_screen(display, "AUTH SUCCESS", "retry left", lockout.retries_left, wifi, 0);
+            Timer::after(Duration::from_secs(RESULT_DISPLAY_SECS)).await;
         }
         AuthOutcome::WrongPin => {
             defmt::warn!("PIN mismatch");
             blink_anomaly(control).await;
             play_fail_tone(buzzer).await;
             log_event(stack, false, true, false, None).await;
+            register_failure(display, lockout).await;
         }
         AuthOutcome::RhythmAnomaly(error) => {
             defmt::warn!("cadence anomaly, reconstruction error = {}", error);
             blink_anomaly(control).await;
             play_fail_tone(buzzer).await;
             log_event(stack, false, false, true, Some(error)).await;
+            register_failure(display, lockout).await;
         }
         AuthOutcome::Empty => {
             control.lock().await.gpio_set(0, false).await;
         }
+    }
+
+    let wifi = WIFI_CONNECTED.load(Ordering::Relaxed);
+    let _ = oled::render_screen(display, "READY", "retry left", lockout.retries_left, wifi, 0);
+}
+
+/// 실패 1회 처리: 남은 횟수 차감, 0이 되면 잠금 카운트다운(그동안 메인 루프가 멈춰있어
+/// 키패드 입력 자체가 무시됨) 후 리셋.
+async fn register_failure<DI>(display: &mut Oled<DI>, lockout: &mut LockoutState)
+where
+    DI: WriteOnlyDataCommand,
+{
+    lockout.retries_left = lockout.retries_left.saturating_sub(1);
+    let wifi = WIFI_CONNECTED.load(Ordering::Relaxed);
+
+    if lockout.retries_left == 0 {
+        for secs_left in (1..=LOCKOUT_SECS).rev() {
+            let _ = oled::render_screen(display, "LOCKED", "time left", secs_left as u8, wifi, 0);
+            Timer::after(Duration::from_secs(1)).await;
+        }
+        lockout.retries_left = MAX_RETRIES;
+    } else {
+        let _ = oled::render_screen(display, "AUTH FAILED", "retry left", lockout.retries_left, wifi, 0);
+        Timer::after(Duration::from_secs(RESULT_DISPLAY_SECS)).await;
     }
 }
 

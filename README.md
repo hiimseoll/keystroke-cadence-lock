@@ -1,6 +1,6 @@
 # keystroke-cadence-lock (RP2040 / embassy-rp)
 
-PIN 입력 시 키를 누르는 리듬(dwell/interval)을 학습해 인증에 보조 신호로 사용하는 도어락 프로젝트. RP2040(Raspberry Pi Pico W) + embassy-rp로 키패드 입력, 온디바이스 CNN 추론, WiFi를 통한 서버 로깅 및 모바일 알림까지 구현되어 있다. SAMD21 기반 초기 버전은 `setup/samd21-toolchain` 브랜치 참고.
+PIN 입력 시 키를 누르는 리듬(dwell/interval)을 학습해 인증에 보조 신호로 사용하는 도어락 프로젝트. RP2040(Raspberry Pi Pico W) + embassy-rp로 키패드 입력, 온디바이스 CNN 추론, OLED UI, WiFi를 통한 서버 로깅 및 모바일 알림까지 구현되어 있다. SAMD21 기반 초기 버전은 `setup/samd21-toolchain` 브랜치 참고.
 
 ## 목차
 
@@ -11,11 +11,13 @@ PIN 입력 시 키를 누르는 리듬(dwell/interval)을 학습해 인증에 �
 - [학습 및 평가](#학습-및-평가-datatrainpy-dataevaluatepy)
 - [온디바이스 추론](#온디바이스-추론-srcmodelrs)
 - [PIN 비교 + 인증 결과 피드백](#pin-비교--인증-결과-피드백)
+- [OLED UI](#oled-ui-srcoledrs)
 - [WiFi 연결](#wifi-연결)
 - [서버 및 알림](#서버-및-알림)
 - [트러블슈팅 기록](#트러블슈팅-기록)
 - [현재 상태](#현재-상태)
 - [다음 단계](#다음-단계)
+- [보류된 아이디어](#보류된-아이디어)
 
 ## 빌드 및 플래시
 
@@ -34,6 +36,7 @@ cargo run
 - 키패드: 4x4 매트릭스, row=GP20/21/22/26, col=GP19/18/17/16
 - UART0 TX: GP0 (Jetson Nano 또는 USB-시리얼 변환기로 데이터 전송)
 - 부저: GP11 (PWM_SLICE5 채널B), 인증 결과 피드백음 출력
+- OLED: 0.96인치 SPI SSD1306(128x64), CLK=GP6/MOSI=GP7/CS=GP5/DC=GP2/RST=GP3, VCC는 3V3(OUT)에서 점퍼로 배선
 
 ## 툴체인
 
@@ -170,6 +173,28 @@ PyTorch `CadenceAutoencoder.forward()`와 연산 순서·flatten 방식(channel-
 - 실패(PIN 오류 또는 리듬 이상): 도(C3) 3회
 - 키 입력 중에는 소리 없음, `#` 완료 시점에만 재생
 
+### 재시도 제한 및 잠금 (LockoutState)
+
+브루트포스 방지를 위해 연속 실패 횟수를 추적한다 (`types::LockoutState`, `MAX_RETRIES = 5`):
+
+- 실패(`WrongPin` 또는 `RhythmAnomaly`) 시 `retries_left`를 1씩 차감
+- `retries_left`가 0이 되면 LOCKED 상태로 전환, 30초(`LOCKOUT_SECS`) 카운트다운을 블로킹 루프로 실행 — 이 동안 메인 루프가 키패드 스캔 자체를 멈추므로 모든 입력이 자동으로 무시된다 (WiFi/서버 태스크는 별도 태스크라 영향 없음)
+- 카운트다운 종료 시 `retries_left`를 5로 리셋하고 READY로 복귀
+- 인증 성공 시에도 `retries_left`를 5로 즉시 리셋 (연속 실패만 카운트)
+
+## OLED UI (src/oled.rs)
+
+0.96인치 SSD1306(128x64)에 `ssd1306` + `embedded-graphics` + `display-interface-spi`로 화면을 그린다. `Ssd1306<DI, ...>`가 인터페이스 타입 `DI`에 대해 제네릭이라, `oled.rs`는 SPI/I2C 어느 쪽으로 연결하든 그대로 재사용 가능하다 — 나중에 I2C OLED로 바꿀 경우 `main.rs`의 버스 초기화와 `interface` 생성 한 줄만 교체하면 된다. SPI 쪽은 embassy-rp의 `Spi`가 `SpiBus`만 구현해서 `embedded-hal-bus`의 `ExclusiveDevice`로 CS 핀을 결합해 `SpiDevice`로 만든다.
+
+화면 구성(위→아래, 전부 가운데정렬):
+- 우측 상단: WiFi 연결 상태(연결 시에만 "wifi ok", 작게)
+- state: `READY` / `INPUT` / `AUTH SUCCESS` / `AUTH FAILED` / `LOCKED` (큰 글씨)
+- 상태 정보: "retry left: N" 또는(LOCKED일 때) "time left: N"
+- 구분선
+- PIN 입력: 누른 자릿수만큼 `*`를 아주 큰 글씨로 실시간 표시
+
+상태 전환: `*` 입력 시 READY→INPUT, 숫자 누를 때마다 `*` 개수 갱신, `#` 완료 시 AUTH SUCCESS/FAILED를 3초(`RESULT_DISPLAY_SECS`) 보여준 뒤 READY로 자동 복귀. WiFi 연결은 별도 태스크에서 비동기로 일어나므로, 메인 루프가 키 입력이 없는 유휴 상태에서도 매 스캔 주기마다 WiFi 상태 변화를 감지해 화면을 갱신한다 (그렇지 않으면 다음 키 입력 전까지 "wifi ok"가 안 뜨는 문제가 있었음).
+
 ## WiFi 연결
 
 `cyw43::Control`은 LED 제어(메인 루프)와 AP 접속(`join`, WiFi 태스크)에서 동시에 필요하므로, `embassy_sync::mutex::Mutex<NoopRawMutex, cyw43::Control>`로 감싸 `&'static` 참조를 양쪽에 공유한다. 단일 executor 구조라 `NoopRawMutex`(경합 없는 협조적 락)로 충분하다.
@@ -249,19 +274,18 @@ Qt6로 커스텀 앱을 만드는 대신, 자체 호스팅한 [ntfy](https://ntf
 
 ## 현재 상태
 
-전체 파이프라인(키패드 스캔/디바운스, cyw43 LED 피드백, `*`/`#` 기반 가변 길이 PIN 구분, UART 전송, `data/logger.py` CSV 로깅, `train.py`/`evaluate.py` 학습·평가, 온디바이스 CNN 추론, PIN 비교/부저 피드백, WiFi AP 연결(DHCP), 서버 이벤트 로깅, ntfy 모바일 알림)까지 실기, 서버, 모바일 앱 전 구간을 end-to-end로 확인했다. 정상 인증, PIN 오류, 리듬 이상 세 케이스 모두 서버 SQLite 기록과 휴대폰 알림까지 확인했다.
+전체 파이프라인(키패드 스캔/디바운스, cyw43 LED 피드백, `*`/`#` 기반 가변 길이 PIN 구분, UART 전송, `data/logger.py` CSV 로깅, `train.py`/`evaluate.py` 학습·평가, 온디바이스 CNN 추론, PIN 비교/재시도 제한/부저 피드백, WiFi AP 연결(DHCP), 서버 이벤트 로깅, ntfy 모바일 알림, SPI OLED UI)까지 실기, 서버, 모바일 앱 전 구간을 end-to-end로 확인했다. 정상 인증, PIN 오류, 리듬 이상, 잠금(LOCKED) 상태 전환까지 OLED 화면과 서버 SQLite 기록, 휴대폰 알림 모두에서 확인했다.
 
 데이터셋은 1차로 확정했다: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐(false accept) 비율 약 5%(1/19)로 학습을 마무리했고, 이 결과로 나온 가중치를 `src/model.rs`에 반영했다. 추가 데이터 수집 및 재학습은 추후 개선 과제로 보류한다.
 
-물리 잠금장치(서보/솔레노이드)는 사용하지 않기로 했다. 대신 0.96인치 OLED(I2C)로 PIN 입력 상태와 문 열림/닫힘 상태를 시각적으로 표시하는 방향으로 스코프를 변경했다.
+물리 잠금장치(서보/솔레노이드)는 사용하지 않기로 했다. 대신 0.96인치 OLED로 PIN 입력 상태와 인증 결과, 재시도/잠금 상태를 시각적으로 표시한다. 이걸로 하드웨어 제작 단계는 완료됐다.
 
 ## 다음 단계
 
-하드웨어 제작은 아래 순서로 마무리하고, 이후 모델 검증 보강과 보고서/발표자료 작성으로 넘어간다.
+하드웨어 제작은 완료됐고, 이제 모델 검증 보강과 보고서/발표자료 작성이 남았다.
 
-1. 0.96인치 OLED 연동(I2C 또는 SPI) — PIN 입력 진행 상태, 문 열림/닫힘 상태 표시. 여기까지가 하드웨어 제작 단계의 최종 완료 지점.
-2. 모델 검증 보강 — 다른 모방(mimic) 데이터를 추가로 수집해 재평가.
-3. 보고서 및 발표자료 작성.
+1. 모델 검증 보강 — 다른 모방(mimic) 데이터를 추가로 수집해 재평가.
+2. 보고서 및 발표자료 작성.
 
 보안 보완(별도 우선순위, 시기 미정): `POST /events`에 인증이 전혀 없어 서버 주소를 아는 누구나 가짜 이벤트를 주입할 수 있다. 공유 시크릿 헤더 검증 등 최소한의 인증 추가가 필요하다. ntfy 토픽 이름도 프로젝트명에서 유추 가능한 문자열이라, 추측이 어려운 랜덤 문자열로 교체를 고려한다.
 
