@@ -13,6 +13,7 @@ PORT = 8080
 
 NTFY_BASE_URL = "http://localhost:8081"  # 같은 서버 안에서 통신하므로 localhost
 
+ANOMALY_THRESHOLD = 0.575790  # src/model.rs의 값과 동일하게 유지 (재학습 시 같이 갱신)
 
 def insert_event(data: dict) -> None:
     conn = sqlite3.connect(DB_PATH)
@@ -48,18 +49,43 @@ def notify(topic: str, title: str, message: str) -> None:
         pass  # 알림 전송 실패해도 이벤트 로깅 자체는 이미 끝난 상태라 무시
 
 
-def maybe_notify(data: dict) -> None:
-    if data.get("lock_unlocked"):
-        notify("keystroke-lock-unlocked", "문 열림", "정상적으로 문이 열렸습니다.")
-    if data.get("wrong_pin"):
-        notify("keystroke-wrong-pin", "PIN 오류", "잘못된 PIN이 입력되었습니다.")
-    if data.get("wrong_rhythm"):
-        error = data.get("reconstruction_error")
-        msg = "PIN은 맞았지만 입력 리듬이 평소와 다릅니다."
-        if error is not None:
-            msg += f" (복원오차 {error:.3f})"
-        notify("keystroke-wrong-rhythm", "리듬 이상 감지", msg)
+def rhythm_deviation_multiplier(error) -> float | None:
+    if error is None:
+        return None
+    return round(error / ANOMALY_THRESHOLD, 1)
 
+def maybe_notify(data: dict) -> None:
+    lock_unlocked = bool(data.get("lock_unlocked"))
+    wrong_pin = bool(data.get("wrong_pin"))
+    wrong_rhythm = bool(data.get("wrong_rhythm"))
+    mult = rhythm_deviation_multiplier(data.get("reconstruction_error"))
+    pct_text = f" (평소 기준의 약 {mult}배 다름)" if mult is not None else ""
+
+    if wrong_pin:
+        notify("keystroke-wrong-pin", "PIN 오류", "잘못된 PIN이 입력되었습니다.")
+        return
+
+    if lock_unlocked and wrong_rhythm:
+        # DuressDetectMode: PIN은 맞아 문은 열렸지만 리듬이 평소와 다름 — 조용한 경보.
+        notify(
+            "keystroke-lock-unlocked",
+            "문 열림 (확인 필요)",
+            f"문이 열렸지만 입력 리듬이 평소와 달랐습니다.{pct_text} 협박/강요 상황일 수 있으니 확인해 주세요.",
+        )
+        notify(
+            "keystroke-wrong-rhythm",
+            "리듬 이상 (문 열림)",
+            f"PIN은 맞았지만 리듬이 평소와 다릅니다.{pct_text} 문은 열렸습니다.",
+        )
+    elif lock_unlocked:
+        notify("keystroke-lock-unlocked", "문 열림", "정상적으로 문이 열렸습니다.")
+    elif wrong_rhythm:
+        # StrictAuthMode: 리듬 이상으로 거부됨.
+        notify(
+            "keystroke-wrong-rhythm",
+            "리듬 이상 감지 (거부됨)",
+            f"PIN은 맞았지만 리듬이 달라 거부되었습니다.{pct_text}",
+        )
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):

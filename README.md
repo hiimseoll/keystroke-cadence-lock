@@ -255,7 +255,12 @@ Qt6 커스텀 앱 대신 자체 호스팅 [ntfy](https://ntfy.sh)(8081번) + 공
 
 - 토픽 3개: `keystroke-lock-unlocked`, `keystroke-wrong-pin`, `keystroke-wrong-rhythm`
 - 원하는 토픽만 구독/해제하는 것이 곧 이벤트별 알림 토글
-- `server.py`의 `maybe_notify()`가 해당 필드가 1인 이벤트만 그 토픽으로 전송
+- `server.py`의 `maybe_notify()`가 해당 필드가 1인 이벤트만 그 토픽으로 전송, `lock_unlocked`/`wrong_pin`/`wrong_rhythm` 조합에 따라 메시지를 다르게 구성한다:
+  - `lock_unlocked=1`만: 정상 성공 — "정상적으로 문이 열렸습니다."
+  - `lock_unlocked=1` + `wrong_rhythm=1` (DuressDetectMode): 문은 열렸지만 리듬이 달랐다는 걸 강조해 두 토픽 모두에 "확인 필요" 문구로 전송
+  - `wrong_rhythm=1`만(`lock_unlocked=0`, StrictAuthMode): 리듬 이상으로 거부됨을 명시
+  - `wrong_pin=1`: PIN 오류
+- 리듬 이상 메시지엔 `reconstruction_error`를 `ANOMALY_THRESHOLD`(`server.py`에 값 복사, 재학습 시 갱신 필요) 대비 배수로 환산해 "평소 기준의 약 N배 다름"으로 표기한다. 퍼센트 대신 배수를 쓴 이유는 상한을 임의로 정하지 않아도 되기 때문 (임계값 기준 100%로 잡으면 조금만 벗어나도 수백 %가 나와 이해하기 어려움).
 
 ## 트러블슈팅 기록
 
