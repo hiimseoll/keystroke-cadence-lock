@@ -39,7 +39,7 @@ use core::sync::atomic::Ordering;
 
 use auth::handle_submit;
 use keypad::{handle_key, scan_matrix};
-use types::{LockoutState, SharedControl, DEBOUNCE_MS, MAX_DIGITS, WIFI_CONNECTED};
+use types::{AuthMode, LockoutState, SharedControl, DEBOUNCE_MS, MAX_DIGITS, WIFI_CONNECTED};
 use wifi::{cyw43_task, net_task, wifi_task};
 
 bind_interrupts!(struct Irqs {
@@ -55,6 +55,19 @@ fn panic() -> ! {
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
+
+    // 인증 모드 선택: GP1을 GND로 short(또는 슬라이드 스위치) = 리듬을 하드 인증 요소로 사용,
+    // floating/HIGH(기본, 내부 풀업) = 현재처럼 리듬 불일치를 duress 신호로만 로깅.
+    // 부팅 시 1회만 읽고 재부팅 전까지 바뀌지 않는다.
+    let auth_mode = {
+        let mode_pin = Input::new(p.PIN_1, Pull::Up);
+        if mode_pin.is_low() {
+            AuthMode::StrictAuthMode
+        } else {
+            AuthMode::DuressDetectMode
+        }
+    };
+
     let fw = aligned_bytes!("../cyw43-firmware/43439A0.bin");
     let clm = aligned_bytes!("../cyw43-firmware/43439A0_clm.bin");
     let nvram = aligned_bytes!("../cyw43-firmware/nvram_rp2040.bin");
@@ -183,6 +196,7 @@ async fn main(spawner: Spawner) {
                             stack,
                             &mut display,
                             &mut lockout,
+                            auth_mode,
                         )
                             .await;
                         recording = false;

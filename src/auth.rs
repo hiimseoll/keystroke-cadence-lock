@@ -19,7 +19,7 @@ use crate::buzzer::{play_fail_tone, play_success_tone};
 use crate::model;
 use crate::oled::{self, Oled};
 use crate::types::{
-    AuthOutcome, LockoutState, SharedControl, LOCKOUT_SECS, MAX_DIGITS, MAX_RETRIES,
+    AuthMode, AuthOutcome, LockoutState, SharedControl, LOCKOUT_SECS, MAX_DIGITS, MAX_RETRIES,
     REGISTERED_PIN, RESULT_DISPLAY_SECS, WIFI_CONNECTED,
 };
 use crate::wifi::log_event;
@@ -34,6 +34,7 @@ pub async fn handle_submit<DI>(
     stack: Stack<'static>,
     display: &mut Oled<DI>,
     lockout: &mut LockoutState,
+    auth_mode: AuthMode,
 ) where
     DI: WriteOnlyDataCommand,
 {
@@ -43,9 +44,18 @@ pub async fn handle_submit<DI>(
             defmt::info!("access granted");
             grant_access(control, buzzer, stack, display, lockout, false, None).await;
         }
+        AuthOutcome::RhythmAnomaly(error) if auth_mode == AuthMode::StrictAuthMode => {
+            // 하드 인증 모드: 리듬도 실제 인증 요소로 취급, PIN 오류와 동일하게 거부.
+            defmt::warn!("rhythm anomaly, hard-auth mode: denying, error = {}", error);
+            blink_anomaly(control).await;
+            play_fail_tone(buzzer).await;
+            lockout.retries_left = lockout.retries_left.saturating_sub(1);
+            log_event(stack, false, false, true, Some(error), lockout.retries_left).await;
+            show_failure(display, lockout).await;
+        }
         AuthOutcome::RhythmAnomaly(error) => {
-            // PIN은 맞았으므로 문은 그대로 연다. 리듬만 다르므로 duress 신호로서
-            // 성공과 동일하게 보이도록 하고, DB에만 wrong_rhythm=1로 조용히 남긴다.
+            // duress 모드(기본값): PIN은 맞았으므로 문은 그대로 연다. 성공과 동일하게
+            // 보이도록 하고, DB에만 wrong_rhythm=1로 조용히 남긴다.
             defmt::warn!("rhythm anomaly but PIN correct, opening (duress log), error = {}", error);
             grant_access(control, buzzer, stack, display, lockout, true, Some(error)).await;
         }

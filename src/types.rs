@@ -37,6 +37,12 @@ pub enum AuthOutcome {
     RhythmAnomaly(f32),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum AuthMode {
+    StrictAuthMode,
+    DuressDetectMode,
+}
+
 // --- 재시도 제한 / 잠금 ---
 pub const MAX_RETRIES: u8 = 5;
 pub const RESULT_DISPLAY_SECS: u64 = 3;
