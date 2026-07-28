@@ -230,37 +230,17 @@ async fn main(spawner: Spawner) {
                         let _ = release_ts.push(now);
                     }
                     if k == '#' && recording {
-                        let outcome = send_and_reset(
+                        handle_submit(
                             &mut press_ts,
                             &mut release_ts,
                             &mut digits,
                             &mut uart_tx,
+                            control,
+                            &mut buzzer,
+                            stack,
                         )
-                            .await;
+                        .await;
                         recording = false;
-                        match outcome {
-                            AuthOutcome::Success => {
-                                defmt::info!("access granted");
-                                control.lock().await.gpio_set(0, false).await;
-                                play_success_tone(&mut buzzer).await;
-                                log_event(stack, true, false, false, None).await;
-                            }
-                            AuthOutcome::WrongPin => {
-                                defmt::warn!("PIN mismatch");
-                                blink_anomaly(control).await;
-                                play_fail_tone(&mut buzzer).await;
-                                log_event(stack, false, true, false, None).await;
-                            }
-                            AuthOutcome::RhythmAnomaly(error) => {
-                                defmt::warn!("cadence anomaly, reconstruction error = {}", error);
-                                blink_anomaly(control).await;
-                                play_fail_tone(&mut buzzer).await;
-                                log_event(stack, false, false, true, Some(error)).await;
-                            }
-                            AuthOutcome::Empty => {
-                                control.lock().await.gpio_set(0, false).await;
-                            }
-                        }
                     }
                 }
                 last_key = None;
@@ -302,6 +282,41 @@ async fn handle_key(
         }
         _ => {
             // UNUSED 키 등은 무시
+        }
+    }
+}
+
+async fn handle_submit(
+    press_ts: &mut Vec<u64, MAX_DIGITS>,
+    release_ts: &mut Vec<u64, MAX_DIGITS>,
+    digits: &mut Vec<u8, MAX_DIGITS>,
+    uart_tx: &mut UartTx<'static, embassy_rp::uart::Blocking>,
+    control: &'static SharedControl,
+    buzzer: &mut Pwm<'static>,
+    stack: Stack<'static>,
+) {
+    let outcome = send_and_reset(press_ts, release_ts, digits, uart_tx).await;
+    match outcome {
+        AuthOutcome::Success => {
+            defmt::info!("access granted");
+            control.lock().await.gpio_set(0, false).await;
+            play_success_tone(buzzer).await;
+            log_event(stack, true, false, false, None).await;
+        }
+        AuthOutcome::WrongPin => {
+            defmt::warn!("PIN mismatch");
+            blink_anomaly(control).await;
+            play_fail_tone(buzzer).await;
+            log_event(stack, false, true, false, None).await;
+        }
+        AuthOutcome::RhythmAnomaly(error) => {
+            defmt::warn!("cadence anomaly, reconstruction error = {}", error);
+            blink_anomaly(control).await;
+            play_fail_tone(buzzer).await;
+            log_event(stack, false, false, true, Some(error)).await;
+        }
+        AuthOutcome::Empty => {
+            control.lock().await.gpio_set(0, false).await;
         }
     }
 }
@@ -376,8 +391,7 @@ async fn blink_anomaly(control: &'static SharedControl) {
     }
 }
 
-/// WiFi 연결 상태일 때만 이벤트를 (지금은 defmt 로그로) 남김.
-/// TODO: embassy-net + HTTP 클라이언트로 실제 DB에 전송하도록 교체.
+/// WiFi 연결 상태일 때만 이벤트를 서버(POST /events)로 전송.
 async fn log_event(
     stack: Stack<'static>,
     lock_unlocked: bool,
