@@ -72,6 +72,7 @@ pub async fn log_event(
     wrong_pin: bool,
     wrong_rhythm: bool,
     error: Option<f32>,
+    retry_count: u8,
 ) {
     if !WIFI_CONNECTED.load(Ordering::Relaxed) {
         return;
@@ -81,13 +82,13 @@ pub async fn log_event(
     let _ = match error {
         Some(e) => write!(
             body,
-            "{{\"lock_unlocked\":{},\"wrong_pin\":{},\"wrong_rhythm\":{},\"reconstruction_error\":{},\"retry_count\":0}}",
-            lock_unlocked, wrong_pin, wrong_rhythm, e
+            "{{\"lock_unlocked\":{},\"wrong_pin\":{},\"wrong_rhythm\":{},\"reconstruction_error\":{},\"retry_count\":{}}}",
+            lock_unlocked, wrong_pin, wrong_rhythm, e, retry_count
         ),
         None => write!(
             body,
-            "{{\"lock_unlocked\":{},\"wrong_pin\":{},\"wrong_rhythm\":{},\"reconstruction_error\":null,\"retry_count\":0}}",
-            lock_unlocked, wrong_pin, wrong_rhythm
+            "{{\"lock_unlocked\":{},\"wrong_pin\":{},\"wrong_rhythm\":{},\"reconstruction_error\":null,\"retry_count\":{}}}",
+            lock_unlocked, wrong_pin, wrong_rhythm, retry_count
         ),
     };
 

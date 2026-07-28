@@ -43,8 +43,8 @@ pub async fn handle_submit<DI>(
             defmt::info!("access granted");
             control.lock().await.gpio_set(0, false).await;
             play_success_tone(buzzer).await;
-            log_event(stack, true, false, false, None).await;
             lockout.retries_left = MAX_RETRIES;
+            log_event(stack, true, false, false, None, lockout.retries_left).await;
 
             let wifi = WIFI_CONNECTED.load(Ordering::Relaxed);
             let _ = oled::render_screen(display, "AUTH SUCCESS", "retry left", lockout.retries_left, wifi, 0);
@@ -54,15 +54,17 @@ pub async fn handle_submit<DI>(
             defmt::warn!("PIN mismatch");
             blink_anomaly(control).await;
             play_fail_tone(buzzer).await;
-            log_event(stack, false, true, false, None).await;
-            register_failure(display, lockout).await;
+            lockout.retries_left = lockout.retries_left.saturating_sub(1);
+            log_event(stack, false, true, false, None, lockout.retries_left).await;
+            show_failure(display, lockout).await;
         }
         AuthOutcome::RhythmAnomaly(error) => {
             defmt::warn!("cadence anomaly, reconstruction error = {}", error);
             blink_anomaly(control).await;
             play_fail_tone(buzzer).await;
-            log_event(stack, false, false, true, Some(error)).await;
-            register_failure(display, lockout).await;
+            lockout.retries_left = lockout.retries_left.saturating_sub(1);
+            log_event(stack, false, false, true, Some(error), lockout.retries_left).await;
+            show_failure(display, lockout).await;
         }
         AuthOutcome::Empty => {
             control.lock().await.gpio_set(0, false).await;
@@ -73,13 +75,12 @@ pub async fn handle_submit<DI>(
     let _ = oled::render_screen(display, "READY", "retry left", lockout.retries_left, wifi, 0);
 }
 
-/// 실패 1회 처리: 남은 횟수 차감, 0이 되면 잠금 카운트다운(그동안 메인 루프가 멈춰있어
-/// 키패드 입력 자체가 무시됨) 후 리셋.
-async fn register_failure<DI>(display: &mut Oled<DI>, lockout: &mut LockoutState)
+/// 실패 결과 표시: 남은 횟수 > 0이면 짧게 보여주고, 0이면 잠금 카운트다운(입력 무시) 후 리셋.
+/// 카운트 차감과 로깅은 이미 handle_submit에서 끝난 뒤 호출되므로, 여기서는 표시만 담당.
+async fn show_failure<DI>(display: &mut Oled<DI>, lockout: &mut LockoutState)
 where
     DI: WriteOnlyDataCommand,
 {
-    lockout.retries_left = lockout.retries_left.saturating_sub(1);
     let wifi = WIFI_CONNECTED.load(Ordering::Relaxed);
 
     if lockout.retries_left == 0 {
