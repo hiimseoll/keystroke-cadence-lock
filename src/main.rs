@@ -1,4 +1,5 @@
-/*
+
+ /*
     Author: hiimseoll
     Date: 2026.07.27.
 
@@ -9,12 +10,14 @@
 
 mod model;
 
-
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 use cyw43::{aligned_bytes, JoinOptions};
 use cyw43_pio::{DEFAULT_CLOCK_DIVIDER, PioSpi};
 use embassy_executor::Spawner;
+use embassy_net::tcp::TcpSocket;
+use embassy_net::{Config as NetConfig, Ipv4Address, Stack, StackResources};
+use embassy_rp::clocks::RoscRng;
 use embassy_rp::gpio::{Input, Level, Output, Pull};
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, PIO0};
 use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
@@ -24,11 +27,12 @@ use embassy_rp::{bind_interrupts, dma};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
+use embedded_io_async::Write as _;
 use heapless::{String, Vec};
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
 
-bind_interrupts!(struct Irqs {
+ bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => PioInterruptHandler<PIO0>;
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH1>;
 });
@@ -63,6 +67,11 @@ const WIFI_SSID: &str = "KCCI601";
 const WIFI_PASSWORD: &str = "@kcci601@";
 const WIFI_RETRY_INTERVAL: Duration = Duration::from_secs(5); // 일단 짧게, 안정화되면 늘릴 것
 
+ // server infos
+const SERVER_ADDR: Ipv4Address = Ipv4Address::new(34, 168, 134, 105);
+const SERVER_PORT: u16 = 8080;
+const SERVER_HOST_HEADER: &str = "34.168.134.105:8080";
+
 type SharedControl = Mutex<NoopRawMutex, cyw43::Control<'static>>;
 
 static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -81,8 +90,13 @@ async fn cyw43_task(
     runner.run().await
 }
 
+ #[embassy_executor::task]
+async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'static>>) -> ! {
+    runner.run().await
+}
+
 #[embassy_executor::task]
-async fn wifi_task(control: &'static SharedControl) {
+async fn wifi_task(control: &'static SharedControl, stack: Stack<'static>) {
     loop {
         if !WIFI_CONNECTED.load(Ordering::Relaxed) {
             let result = {
@@ -91,8 +105,10 @@ async fn wifi_task(control: &'static SharedControl) {
             };
             match result {
                 Ok(()) => {
+                    defmt::info!("wifi joined, waiting for DHCP...");
+                    stack.wait_config_up().await;
                     WIFI_CONNECTED.store(true, Ordering::Relaxed);
-                    defmt::info!("wifi connected");
+                    defmt::info!("wifi connected, ip acquired");
                     let mut ctrl = control.lock().await;
                     for _ in 0..2 {
                         ctrl.gpio_set(0, true).await;
@@ -109,7 +125,6 @@ async fn wifi_task(control: &'static SharedControl) {
         Timer::after(WIFI_RETRY_INTERVAL).await;
     }
 }
-
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
@@ -134,7 +149,7 @@ async fn main(spawner: Spawner) {
 
     static STATE: StaticCell<cyw43::State> = StaticCell::new();
     let state = STATE.init(cyw43::State::new());
-    let (_net_device, mut control, runner) = cyw43::new(state, pwr, spi, fw, nvram).await;
+    let (net_device, mut control, runner) = cyw43::new(state, pwr, spi, fw, nvram).await;
     spawner.spawn(cyw43_task(runner).unwrap());
 
     control.init(clm).await;
@@ -142,10 +157,19 @@ async fn main(spawner: Spawner) {
         .set_power_management(cyw43::PowerManagementMode::PowerSave)
         .await;
 
+    // --- 네트워크 스택 (DHCP) ---
+    let mut rng = RoscRng;
+    let net_config = NetConfig::dhcpv4(Default::default());
+    let seed = rng.next_u64();
+    static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
+    let (stack, net_runner) = embassy_net::new(net_device, net_config, RESOURCES.init(StackResources::new()), seed);
+    spawner.spawn(net_task(net_runner).unwrap());
+
     // --- WiFi: Control을 Mutex로 감싸서 메인 루프(LED)와 wifi_task(join)가 공유 ---
     static CONTROL: StaticCell<SharedControl> = StaticCell::new();
     let control: &'static SharedControl = CONTROL.init(Mutex::new(control));
-    spawner.spawn(wifi_task(control).unwrap());
+    spawner.spawn(wifi_task(control, stack).unwrap());
+
 
     let mut uart_tx = UartTx::new_blocking(p.UART0, p.PIN_0, UartConfig::default());
 
@@ -219,19 +243,19 @@ async fn main(spawner: Spawner) {
                                 defmt::info!("access granted");
                                 control.lock().await.gpio_set(0, false).await;
                                 play_success_tone(&mut buzzer).await;
-                                log_if_connected("door_open");
+                                log_event(stack, true, false, false, None).await;
                             }
                             AuthOutcome::WrongPin => {
                                 defmt::warn!("PIN mismatch");
                                 blink_anomaly(control).await;
                                 play_fail_tone(&mut buzzer).await;
-                                log_if_connected("wrong_pin");
+                                log_event(stack, false, true, false, None).await;
                             }
                             AuthOutcome::RhythmAnomaly(error) => {
                                 defmt::warn!("cadence anomaly, reconstruction error = {}", error);
                                 blink_anomaly(control).await;
                                 play_fail_tone(&mut buzzer).await;
-                                log_if_connected("rhythm_anomaly");
+                                log_event(stack, false, false, true, Some(error)).await;
                             }
                             AuthOutcome::Empty => {
                                 control.lock().await.gpio_set(0, false).await;
@@ -354,12 +378,61 @@ async fn blink_anomaly(control: &'static SharedControl) {
 
 /// WiFi 연결 상태일 때만 이벤트를 (지금은 defmt 로그로) 남김.
 /// TODO: embassy-net + HTTP 클라이언트로 실제 DB에 전송하도록 교체.
-fn log_if_connected(event: &str) {
-    if WIFI_CONNECTED.load(Ordering::Relaxed) {
-        defmt::info!("[DB LOG] {}", event);
+async fn log_event(
+    stack: Stack<'static>,
+    lock_unlocked: bool,
+    wrong_pin: bool,
+    wrong_rhythm: bool,
+    error: Option<f32>,
+) {
+    if !WIFI_CONNECTED.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let mut body: String<128> = String::new();
+    let _ = match error {
+        Some(e) => write!(
+            body,
+            "{{\"lock_unlocked\":{},\"wrong_pin\":{},\"wrong_rhythm\":{},\"reconstruction_error\":{},\"retry_count\":0}}",
+            lock_unlocked, wrong_pin, wrong_rhythm, e
+        ),
+        None => write!(
+            body,
+            "{{\"lock_unlocked\":{},\"wrong_pin\":{},\"wrong_rhythm\":{},\"reconstruction_error\":null,\"retry_count\":0}}",
+            lock_unlocked, wrong_pin, wrong_rhythm
+        ),
+    };
+
+    let mut request: String<384> = String::new();
+    let _ = write!(
+        request,
+        "POST /events HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        SERVER_HOST_HEADER,
+        body.len(),
+        body
+    );
+
+    let mut rx_buffer = [0u8; 256];
+    let mut tx_buffer = [0u8; 512];
+    let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
+    socket.set_timeout(Some(Duration::from_secs(5)));
+
+    if socket.connect((SERVER_ADDR, SERVER_PORT)).await.is_err() {
+        defmt::warn!("db log: connect failed");
+        return;
+    }
+
+    if socket.write_all(request.as_bytes()).await.is_err() {
+        defmt::warn!("db log: write failed");
+        return;
+    }
+
+    let mut resp = [0u8; 32];
+    match socket.read(&mut resp).await {
+        Ok(n) if n > 0 => defmt::info!("db log: sent ({} byte response)", n),
+        _ => defmt::warn!("db log: no response"),
     }
 }
-
 fn tone_config(freq_hz: u32) -> PwmConfig {
     let clock_freq_hz = embassy_rp::clocks::clk_sys_freq();
     let divider: u8 = 125;

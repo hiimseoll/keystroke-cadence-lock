@@ -185,11 +185,16 @@ PyTorch `CadenceAutoencoder.forward()`와 연산 순서·flatten 방식(channel-
 ### 펌웨어: Control 공유 + 재연결 태스크
 `cyw43::Control`은 LED 제어(메인 루프)와 AP 접속(`join`, WiFi 태스크)에서 동시에 필요해서, `embassy_sync::mutex::Mutex<NoopRawMutex, cyw43::Control>`로 감싸 `&'static` 참조를 양쪽에 공유. 단일 executor 구조라 `NoopRawMutex`(경합 없는 협조적 락)로 충분.
 
-`wifi_task`는 짧은 주기(5초)로 돌면서 `WIFI_CONNECTED` 플래그(`AtomicBool`)가 `false`일 때만 `join()` 시도. 이미 연결된 상태에서 불필요한 재접속 시도로 인한 순간 끊김을 피하기 위함이지만, 반대로 "연결된 줄 알았는데 조용히 끊긴 경우"는 아직 감지 못 함 — embassy-net으로 IP/링크 상태까지 다룰 때 보완 예정.
+`wifi_task`는 짧은 주기(5초)로 돌면서 `WIFI_CONNECTED` 플래그(`AtomicBool`)가 `false`일 때만 `join()` 시도. 이미 연결된 상태에서 불필요한 재접속 시도로 인한 순간 끊김을 피하기 위함이지만, 반대로 "연결된 줄 알았는데 조용히 끊긴 경우"는 아직 감지 못 함 — embassy-net 링크 상태 이벤트로 보완 예정.
 
-연결 성공 시 `defmt::info!` 로그(프로브 있을 때만 확인 가능)와 별개로, 온보드 LED를 짧게 2번 깜빡여 프로브 없이도 눈으로 연결 확인 가능하게 함.
+`join()` 성공 후 `stack.wait_config_up().await`로 DHCP까지 끝난 시점(L2 연결이 아니라 실제 IP 확보 시점)에야 `WIFI_CONNECTED = true`로 세팅. 연결 성공 시 `defmt::info!` 로그(프로브 있을 때만 확인 가능)와 별개로, 온보드 LED를 짧게 2번 깜빡여 프로브 없이도 눈으로 연결 확인 가능하게 함.
 
-`#` 완료 처리(`AuthOutcome` match) 안에서 `WIFI_CONNECTED`가 `true`일 때만 `log_if_connected()` 호출 — WiFi 미연결이어도 LED/부저 피드백은 항상 그대로 동작하고, DB 로깅만 건너뜀. 현재 `log_if_connected`는 실제 전송 대신 `defmt` 로그로 자리만 잡아둔 상태 (다음 단계에서 embassy-net + HTTP 클라이언트로 실제 전송하도록 교체 예정).
+### 펌웨어: TCP/HTTP 클라이언트 (log_event)
+`embassy-net`(DHCP) + `embedded-io-async`만으로, HTTP 클라이언트 크레이트(reqwless 등) 없이 `TcpSocket`에 HTTP/1.1 POST 요청을 직접 문자열로 만들어 전송 (고정 엔드포인트에 작은 JSON 하나 보내는 정도라 별도 크레이트 의존성 없이 충분).
+
+`#` 완료 처리(`AuthOutcome` match) 안에서 각 분기가 `log_event(stack, lock_unlocked, wrong_pin, wrong_rhythm, error)`를 호출. `WIFI_CONNECTED`가 `false`면 함수 진입 즉시 리턴 — WiFi 미연결이어도 LED/부저 피드백은 항상 그대로 동작하고 DB 로깅만 건너뜀. 연결 상태면 서버 스키마와 동일한 필드로 JSON 바디를 만들어 `POST /events`로 전송 (`retry_count`는 아직 미구현이라 항상 `0`).
+
+로깅 전송이 메인 루프 안에서 순차 실행되므로, 서버 응답이 느리거나 타임아웃(최대 5초)이면 그동안 다음 키 입력 스캔이 잠깐 멈춤 — 지금 스케일에선 문제 없는 수준이라 별도 태스크 분리는 보류.
 
 ### 서버: GCP CentOS + SQLite + 경량 HTTP 서버
 GCP free tier(e2-micro, CentOS Stream 10) 인스턴스에 인증 이벤트 로그용 SQLite DB와 이를 받는 HTTP 서버를 구축:
@@ -215,14 +220,11 @@ curl로 외부 → GCP 방화벽 → firewalld → systemd 서비스 → SQLite 
 
 ## 현재 상태
 
-전체 파이프라인(키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송 → `data/logger.py` CSV 로깅 → `train.py`/`evaluate.py` 학습·평가 → 온디바이스 CNN 추론 → PIN 비교/부저 피드백 → WiFi AP 연결)이 실제 입력으로 검증됨.
+전체 파이프라인(키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송 → `data/logger.py` CSV 로깅 → `train.py`/`evaluate.py` 학습·평가 → 온디바이스 CNN 추론 → PIN 비교/부저 피드백 → WiFi AP 연결(DHCP) → 서버 이벤트 로깅)까지 실기 + 서버 양쪽 end-to-end로 검증됨. 정상 인증/PIN 오류/리듬 이상 세 케이스 전부 서버 SQLite에 올바른 필드로 기록되는 것 확인.
 
 데이터셋 1차 fix: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐(false accept) 비율 약 5% (1/19)로 학습을 마무리하고, 이 결과로 나온 가중치를 `src/model.rs`에 반영함. 추가 데이터 수집/재학습은 추후 개선 과제로 보류.
 
-WiFi AP 연결(join) 및 로깅 서버 인프라(SQLite + HTTP 서버 + systemd + 방화벽)까지 실기/서버 양쪽 다 동작 확인 완료. 펌웨어에서 서버로 실제 HTTP POST를 보내는 부분만 남음.
-
 ## 다음 단계
 
-- 펌웨어에 embassy-net 스택 추가 (DHCP로 IP 획득) + 최소 HTTP 클라이언트 구현
-- `log_if_connected()`를 실제 `POST http://<서버IP>:8080/events` 호출로 교체 (스키마에 맞춰 `lock_unlocked`/`wrong_pin`/`wrong_rhythm`/`reconstruction_error`/`retry_count` JSON 전송)
 - 잠금장치(서보/솔레노이드) 제어 연동
+- (선택) `retry_count` 실측 로직 추가, WiFi 링크 끊김 감지/재연결 보완
