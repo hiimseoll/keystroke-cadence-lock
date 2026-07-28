@@ -197,9 +197,9 @@ PyTorch `CadenceAutoencoder.forward()`와 연산 순서·flatten 방식(channel-
 로깅 전송이 메인 루프 안에서 순차 실행되므로, 서버 응답이 느리거나 타임아웃(최대 5초)이면 그동안 다음 키 입력 스캔이 잠깐 멈춤 — 지금 스케일에선 문제 없는 수준이라 별도 태스크 분리는 보류.
 
 ### 서버: GCP CentOS + SQLite + 경량 HTTP 서버
-GCP free tier(e2-micro, CentOS Stream 10) 인스턴스에 인증 이벤트 로그용 SQLite DB와 이를 받는 HTTP 서버를 구축:
+GCP free tier(e2-micro, CentOS Stream 10) 인스턴스에 인증 이벤트 로그용 SQLite DB와 이를 받는 HTTP 서버를 구축. 소스는 `server/`에 로컬 저장소로 버전 관리하고, 실제 배포는 GCP 서버의 `~/keystroke-cadence-lock/`에 동일 파일을 올리는 방식 (자동 배포 스크립트는 아직 없음, 수동 복사).
 
-- **DB 스키마** (`~/keystroke-cadence-lock/data/events.db`):
+- **DB 스키마** (`server/schema.sql`, 서버에는 `~/keystroke-cadence-lock/data/events.db`):
   ```sql
   CREATE TABLE auth_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -212,19 +212,29 @@ GCP free tier(e2-micro, CentOS Stream 10) 인스턴스에 인증 이벤트 로�
   );
   ```
   타임스탬프는 Pico W에 RTC/NTP가 없어 서버가 이벤트를 받은 시각 기준으로 기록. `retry_count`는 아직 펌웨어에서 측정 안 함 (컬럼만 미리 준비, 기본값 0).
-- **HTTP 서버** (`~/keystroke-cadence-lock/server.py`): 외부 의존성 없이 Python stdlib(`http.server`, `sqlite3`, `json`)만 사용. `POST /events`로 JSON 받아서 위 스키마 그대로 insert.
+- **HTTP 서버** (`server/server.py`): 외부 의존성 없이 Python stdlib(`http.server`, `sqlite3`, `json`, `urllib.request`)만 사용. `POST /events`로 JSON 받아서 위 스키마 그대로 insert하고, 이벤트 종류에 맞는 ntfy 토픽으로 알림 전송.
 - **상시 구동**: systemd 서비스(`keystroke-lock-server.service`)로 등록, 부팅 시 자동 시작 + 비정상 종료 시 재시작.
-- **방화벽**: GCP VPC 방화벽(콘솔) + CentOS `firewalld` 양쪽 다 `tcp:8080` 인그레스 허용 필요. GCP 방화벽 규칙 트러블슈팅은 위 트러블슈팅 기록 참고.
+- **방화벽**: GCP VPC 방화벽(콘솔) + CentOS `firewalld` 양쪽 다 필요한 포트(`8080`, ntfy용 `8081`) 인그레스 허용 필요. GCP 방화벽 규칙 트러블슈팅은 위 트러블슈팅 기록 참고.
 
 curl로 외부 → GCP 방화벽 → firewalld → systemd 서비스 → SQLite insert까지 전체 경로 검증 완료.
 
+### 모바일 알림 (ntfy)
+Qt6로 커스텀 앱을 만드는 대신, 자체 호스팅한 [ntfy](https://ntfy.sh)(오픈소스 pub/sub 알림 서버, 8081번 포트) + 공식 Android 앱 조합으로 대체. Firebase/Apple 개발자 계정, 커스텀 앱 개발 없이 앱이 완전히 종료된 상태에서도 알림 수신 가능.
+
+- 이벤트 종류별로 토픽 3개 분리: `keystroke-lock-unlocked`, `keystroke-wrong-pin`, `keystroke-wrong-rhythm`
+- 사용자가 원하는 토픽만 앱에서 구독/구독해제 — 이게 곧 "이벤트별 알림 토글" (별도 UI/코드 불필요)
+- `server.py`의 `maybe_notify()`가 `insert_event()` 직후 호출되어, 해당 필드가 1인 이벤트만 그 토픽으로 `POST http://localhost:8081/<topic>` 전송
+- 세 종류(문 열림/PIN 오류/리듬 이상) 전부 실기로 알림 수신 확인 완료
+
 ## 현재 상태
 
-전체 파이프라인(키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송 → `data/logger.py` CSV 로깅 → `train.py`/`evaluate.py` 학습·평가 → 온디바이스 CNN 추론 → PIN 비교/부저 피드백 → WiFi AP 연결(DHCP) → 서버 이벤트 로깅)까지 실기 + 서버 양쪽 end-to-end로 검증됨. 정상 인증/PIN 오류/리듬 이상 세 케이스 전부 서버 SQLite에 올바른 필드로 기록되는 것 확인.
+전체 파이프라인(키패드 스캔/디바운스 → cyw43 LED 피드백 → `*`/`#` 기반 가변 길이 PIN 구분 → UART 전송 → `data/logger.py` CSV 로깅 → `train.py`/`evaluate.py` 학습·평가 → 온디바이스 CNN 추론 → PIN 비교/부저 피드백 → WiFi AP 연결(DHCP) → 서버 이벤트 로깅 → ntfy 모바일 알림)까지 실기 + 서버 + 모바일 앱 전 구간 end-to-end로 검증됨. 정상 인증/PIN 오류/리듬 이상 세 케이스 전부 서버 SQLite 기록 및 휴대폰 알림까지 확인.
 
 데이터셋 1차 fix: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐(false accept) 비율 약 5% (1/19)로 학습을 마무리하고, 이 결과로 나온 가중치를 `src/model.rs`에 반영함. 추가 데이터 수집/재학습은 추후 개선 과제로 보류.
 
+물리 잠금장치(서보/솔레노이드)는 사용하지 않기로 결정 — 대신 0.96인치 OLED(I2C)로 PIN 입력 상태 및 문 열림/닫힘 상태를 시각적으로 표시하는 방향으로 스코프 변경.
+
 ## 다음 단계
 
-- 잠금장치(서보/솔레노이드) 제어 연동
+- 0.96인치 I2C OLED 연동 — PIN 입력 진행 상태, 문 열림/닫힘 상태 표시
 - (선택) `retry_count` 실측 로직 추가, WiFi 링크 끊김 감지/재연결 보완
