@@ -35,9 +35,9 @@ cargo run
 - WiFi(CYW43439): 온보드 LED 제어, AP 연결(WPA2), 이벤트 로깅
 - 키패드: 4x4 매트릭스, row=GP20/21/22/26, col=GP19/18/17/16
 - UART0 TX: GP0 (Jetson Nano 또는 USB-시리얼 변환기로 데이터 전송)
-- 부저: GP11 (PWM_SLICE5 채널B), 인증 결과 피드백음 출력
-- OLED: 0.96인치 SPI SSD1306(128x64), CLK=GP6/MOSI=GP7/CS=GP5/DC=GP2/RST=GP3, VCC는 3V3(OUT)에서 점퍼로 배선
-- 인증 모드 스위치: GP1 (내부 풀업, GND short 시 하드 인증 모드) — 아래 "인증 모드 선택" 참고
+- 부저: GP28 (PWM_SLICE6 채널A), 인증 결과 피드백음 출력
+- OLED: 0.96인치 SPI SSD1306(128x64), CLK=GP6/MOSI=GP7/CS=GP5/DC=GP8/RST=GP9, VCC는 3V3(OUT)에서 점퍼로 배선
+- 인증 모드 스위치: GND가 공통인 3핀 스위치, GP1/GP2(둘 다 내부 풀업) — 아래 "인증 모드 선택" 참고
 
 ## 툴체인
 
@@ -174,28 +174,31 @@ PyTorch `CadenceAutoencoder.forward()`와 연산 순서·flatten 방식(channel-
 
 **PIN이 하드 게이트, 리듬은 소프트 신호(duress detection)라는 게 핵심 설계 방향이다.** `WrongPin`만 문을 거부하고 재시도 횟수를 차감한다. `RhythmAnomaly`(PIN은 맞는데 리듬만 다름)는 `Success`와 동일하게 문을 열고 재시도 횟수도 리셋한다 — LED·부저·OLED가 정상 성공과 완전히 동일하게 동작한다(`grant_access` 공용 함수). 차이는 서버에만 남는다: `wrong_rhythm=1` 로깅 + ntfy 알림. 강요당한 상황에서 문을 거부하면 위험이 커지고, 겉으로 티가 나면 옆에서 지켜보는 사람이 눈치챌 수 있어서 이 두 가지를 감춰야 한다는 게 전제다.
 
-부저(GP11, PWM, 낮은음·낮은 듀티비):
+부저(GP28, PWM, 낮은음·낮은 듀티비):
 - 성공(`Success`/`RhythmAnomaly` 공통): 도(C3, 131Hz) → 솔(G3, 196Hz)
-- 실패(`WrongPin`, 또는 하드 모드의 `RhythmAnomaly`): 도(C3) 3회
+- 실패(`WrongPin`, 또는 `StrictAuthMode`의 `RhythmAnomaly`): 도(C3) 3회
 - 키 입력 중 소리 없음, `#` 완료 시점에만 재생
 
-### 인증 모드 선택 (하드 인증 vs duress 모드)
+### 인증 모드 선택 (StrictAuthMode vs DuressDetectMode)
 
-GP1(내부 풀업)을 **부팅 시 1회만** 읽어 모드를 고정한다 (재부팅 전까지 변경 불가):
+GND가 공통(pole)인 3핀 스위치를 GP1/GP2(둘 다 내부 풀업)에 연결해서 **부팅 시 1회만** 모드를 고정한다 (`types::AuthMode`, 재부팅 전까지 변경 불가):
 
-- GND로 short(점퍼선 또는 슬라이드 스위치): **하드 인증 모드** — `RhythmAnomaly`도 `WrongPin`과 동일하게 문을 거부하고 재시도를 차감한다.
-- floating(기본, 내부 풀업으로 HIGH 유지): **duress 모드(기본값)** — 위에서 설명한 대로 리듬 불일치는 문을 열고 로깅만 한다.
+- GND-GP2 연결: **`StrictAuthMode`** — `RhythmAnomaly`도 `WrongPin`과 동일하게 문을 거부하고 재시도를 차감한다.
+- GND-GP1 연결: **`DuressDetectMode`(기본값)** — 위에서 설명한 대로 리듬 불일치는 문을 열고 로깅만 한다.
+- 배선 불량 등으로 GP1/GP2 둘 다 HIGH로 읽히는 애매한 상태면 안전한 쪽인 `DuressDetectMode`로 기본 설정된다 (`StrictAuthMode`가 잘못 걸리면 본인이 잠길 위험이 있어서, 실패 시 더 안전한 쪽으로 fallback).
 
-이 둘은 단순 기능 토글이 아니라 **서로 다른 보안 철학**이다. 하드 모드는 리듬을 실제 인증 요소로 써서 보안을 높이지만 duress 신호 기능 자체가 사라진다. duress 모드는 PIN 단독 보안 수준(+ 사후 탐지)에 머물지만 강요 상황에 안전하다. 상황에 맞는 모드를 사용자가 물리 스위치로 직접 고르라는 의도다.
+GP0(UART0 TX)은 스위치 배선에 쓰지 않는다 — 같은 핀을 겸용하면 UART 송신 파형에 스위치 판독값이 물려서 부팅 시점에 따라 모드가 불안정하게 읽힐 수 있다.
+
+이 둘은 단순 기능 토글이 아니라 **서로 다른 보안 철학**이다. `StrictAuthMode`는 리듬을 실제 인증 요소로 써서 보안을 높이지만 duress 신호 기능 자체가 사라진다. `DuressDetectMode`는 PIN 단독 보안 수준(+ 사후 탐지)에 머물지만 강요 상황에 안전하다. 상황에 맞는 모드를 사용자가 물리 스위치로 직접 고르라는 의도다.
 
 ### 재시도 제한 및 잠금 (LockoutState)
 
 브루트포스 방지용 연속 PIN 실패 카운트 (`types::LockoutState`, `MAX_RETRIES = 5`):
 
-- `WrongPin`(또는 하드 모드의 `RhythmAnomaly`)일 때만 `retries_left` 차감
+- `WrongPin`(또는 `StrictAuthMode`의 `RhythmAnomaly`)일 때만 `retries_left` 차감
 - 0이 되면 LOCKED 상태로 30초(`LOCKOUT_SECS`) 카운트다운을 블로킹 루프로 실행 — 메인 루프가 멈추므로 그동안 모든 키 입력이 자동 무시된다 (WiFi/서버 태스크는 별도 태스크라 영향 없음)
 - 카운트다운 종료 시 `retries_left`를 5로 리셋, READY로 복귀
-- 문이 열리는 모든 경우(`Success`/duress 모드의 `RhythmAnomaly`)는 `retries_left`를 5로 즉시 리셋
+- 문이 열리는 모든 경우(`Success`/`DuressDetectMode`의 `RhythmAnomaly`)는 `retries_left`를 5로 즉시 리셋
 
 ## OLED UI (src/oled.rs)
 
@@ -283,16 +286,17 @@ Qt6 커스텀 앱 대신 자체 호스팅 [ntfy](https://ntfy.sh)(8081번) + 공
 
 ## 현재 상태
 
-전체 파이프라인(키패드 → 온디바이스 CNN 추론 → PIN 비교/duress 로직/재시도 제한 → 부저/OLED 피드백 → WiFi 연결 → 서버 로깅 → ntfy 알림)이 실기·서버·모바일 앱 전 구간 end-to-end로 동작 확인됐다. 정상 인증, PIN 오류, 리듬 이상(duress/하드 모드 양쪽), LOCKED 전환까지 OLED·서버 SQLite·휴대폰 알림 모두에서 확인.
+**하드웨어 제작 1차 완성** (추후 I2C OLED로 교체하는 것 외에는 추가 하드웨어 변경 계획 없음). 전체 파이프라인(키패드 → 온디바이스 CNN 추론 → PIN 비교/`AuthMode`(StrictAuthMode·DuressDetectMode)/재시도 제한 → 부저/OLED 피드백 → WiFi 연결 → 서버 로깅 → ntfy 알림)이 실기·서버·모바일 앱 전 구간 end-to-end로 동작 확인됐다. 정상 인증, PIN 오류, 리듬 이상(양쪽 모드), LOCKED 전환까지 OLED·서버 SQLite·휴대폰 알림 모두에서 확인.
 
 데이터셋 1차 확정: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐 비율 약 5%(1/19). 가중치는 `src/model.rs`에 반영. 추가 수집/재학습은 보류.
 
-물리 잠금장치는 사용하지 않고 OLED로 상태를 표시하는 것으로 스코프를 확정했다. 하드웨어 제작 단계는 완료.
+물리 잠금장치는 사용하지 않고 OLED로 상태를 표시하는 것으로 스코프를 확정했다.
 
 ## 다음 단계
 
-1. 모델 검증 보강 — 모방 데이터 추가 수집 및 재평가
-2. 보고서 및 발표자료 작성
+1. (선택) I2C OLED로 교체 — `oled.rs`는 인터페이스 제네릭이라 `main.rs`의 버스 초기화/`interface` 생성부만 교체하면 됨
+2. 모델 검증 보강 — 모방 데이터 추가 수집 및 재평가
+3. 보고서 및 발표자료 작성
 
 보안 보완(우선순위 낮음): `POST /events` 인증 부재(공유 시크릿 헤더 등 필요), ntfy 토픽명이 추측 가능한 문자열(랜덤화 고려).
 

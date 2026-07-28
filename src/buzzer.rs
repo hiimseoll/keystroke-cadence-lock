@@ -3,7 +3,7 @@
     Date: 2026.07.28.
  */
 
-//! GP11(PWM_SLICE5 채널B) 부저 톤 생성.
+//! GP28(PWM_SLICE6 채널A) 부저 톤 생성.
 
 use embassy_rp::pwm::{Config as PwmConfig, Pwm};
 use embassy_time::{Duration, Timer};
@@ -17,7 +17,7 @@ fn tone_config(freq_hz: u32) -> PwmConfig {
     let mut c = PwmConfig::default();
     c.divider = divider.into();
     c.top = top;
-    c.compare_b = top / 8; // 낮은 듀티비 = 조용한 음량
+    c.compare_a = top / 8; // 낮은 듀티비 = 조용한 음량
     c
 }
 
@@ -26,7 +26,7 @@ async fn play_tone(buzzer: &mut Pwm<'static>, freq_hz: u32, duration_ms: u64) {
     buzzer.set_config(&cfg);
     Timer::after(Duration::from_millis(duration_ms)).await;
     let mut off = cfg.clone();
-    off.compare_b = 0;
+    off.compare_a = 0;
     buzzer.set_config(&off);
     Timer::after(Duration::from_millis(30)).await;
 }

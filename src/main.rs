@@ -56,12 +56,20 @@ fn panic() -> ! {
 async fn main(spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
 
-    // 인증 모드 선택: GP1을 GND로 short(또는 슬라이드 스위치) = 리듬을 하드 인증 요소로 사용,
-    // floating/HIGH(기본, 내부 풀업) = 현재처럼 리듬 불일치를 duress 신호로만 로깅.
+    // 인증 모드 선택: GND가 공통(pole)인 3핀 스위치.
+    // GND-GP1 연결 = DuressDetectMode, GND-GP2 연결 = StrictAuthMode.
+    // 둘 다 안 물린 애매한 경우는 안전한 쪽인 DuressDetectMode를 기본값으로 둔다.
     // 부팅 시 1회만 읽고 재부팅 전까지 바뀌지 않는다.
     let auth_mode = {
-        let mode_pin = Input::new(p.PIN_1, Pull::Up);
-        if mode_pin.is_low() {
+        let duress_pin = Input::new(p.PIN_1, Pull::Up);
+        let strict_pin = Input::new(p.PIN_2, Pull::Up);
+        let strict_low = strict_pin.is_low();
+        defmt::info!(
+            "auth mode pins: duress_pin_low={}, strict_pin_low={}",
+            duress_pin.is_low(),
+            strict_low
+        );
+        if strict_low {
             AuthMode::StrictAuthMode
         } else {
             AuthMode::DuressDetectMode
@@ -112,16 +120,16 @@ async fn main(spawner: Spawner) {
 
     let mut uart_tx = UartTx::new_blocking(p.UART0, p.PIN_0, UartConfig::default());
 
-    // --- 부저 (GP11 = PWM_SLICE5 채널B) ---
-    let mut buzzer = Pwm::new_output_b(p.PWM_SLICE5, p.PIN_11, PwmConfig::default());
+    // --- 부저 (GP28 = PWM_SLICE6 채널A) ---
+    let mut buzzer = Pwm::new_output_a(p.PWM_SLICE6, p.PIN_28, PwmConfig::default());
 
-    // --- OLED (SPI0: CLK=GP6, MOSI=GP7, CS=GP5, DC=GP2, RST=GP3) ---
-    let mut oled_rst = Output::new(p.PIN_3, Level::Low);
+    // --- OLED (SPI0: CLK=GP6, MOSI=GP7, CS=GP5, DC=GP8, RST=GP9) ---
+    let mut oled_rst = Output::new(p.PIN_9, Level::Low);
     Timer::after(Duration::from_millis(10)).await;
     oled_rst.set_high();
     Timer::after(Duration::from_millis(10)).await;
 
-    let oled_dc = Output::new(p.PIN_2, Level::Low);
+    let oled_dc = Output::new(p.PIN_8, Level::Low);
     let oled_cs = Output::new(p.PIN_5, Level::High);
     let spi = Spi::new_blocking_txonly(p.SPI0, p.PIN_6, p.PIN_7, SpiConfig::default());
     let spi_dev = ExclusiveDevice::new_no_delay(spi, oled_cs).unwrap();
