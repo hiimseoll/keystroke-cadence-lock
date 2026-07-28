@@ -1,22 +1,25 @@
 
- /*
-    Author: hiimseoll
-    Date: 2026.07.27.
+/*
+   Author: hiimseoll
+   Date: 2026.07.27.
 
- */
+*/
 
 #![no_std]
 #![no_main]
 
+mod auth;
+mod buzzer;
+mod keypad;
 mod model;
+mod types;
+mod wifi;
+mod oled;
 
-use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, Ordering};
-use cyw43::{aligned_bytes, JoinOptions};
+use cyw43::aligned_bytes;
 use cyw43_pio::{DEFAULT_CLOCK_DIVIDER, PioSpi};
 use embassy_executor::Spawner;
-use embassy_net::tcp::TcpSocket;
-use embassy_net::{Config as NetConfig, Ipv4Address, Stack, StackResources};
+use embassy_net::{Config as NetConfig, StackResources};
 use embassy_rp::clocks::RoscRng;
 use embassy_rp::gpio::{Input, Level, Output, Pull};
 use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, PIO0};
@@ -24,15 +27,21 @@ use embassy_rp::pio::{InterruptHandler as PioInterruptHandler, Pio};
 use embassy_rp::pwm::{Config as PwmConfig, Pwm};
 use embassy_rp::uart::{Config as UartConfig, UartTx};
 use embassy_rp::{bind_interrupts, dma};
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
-use embedded_io_async::Write as _;
-use heapless::{String, Vec};
+use heapless::Vec;
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
+use display_interface_spi::SPIInterface;
+use embassy_rp::spi::{Config as SpiConfig, Spi};
+use embedded_hal_bus::spi::ExclusiveDevice;
 
- bind_interrupts!(struct Irqs {
+use auth::handle_submit;
+use keypad::{handle_key, scan_matrix};
+use types::{SharedControl, DEBOUNCE_MS, MAX_DIGITS};
+use wifi::{cyw43_task, net_task, wifi_task};
+
+bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => PioInterruptHandler<PIO0>;
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH1>;
 });
@@ -42,89 +51,6 @@ fn panic() -> ! {
     panic_probe::hard_fault();
 }
 
-const ROWS: usize = 4;
-const COLS: usize = 4;
-const DEBOUNCE_MS: u64 = 15;
-const MAX_DIGITS: usize = 8;
-const UNUSED: char = ' ';
-
-// 행0(S1~4)=미사용, 행1(S5~8), 행2(S9~12), 행3(S13~16)
-const KEYMAP: [[char; COLS]; ROWS] = [
-    [UNUSED, UNUSED, UNUSED, UNUSED],
-    ['3', '6', '9', '#'],
-    ['2', '5', '8', '0'],
-    ['1', '4', '7', '*'],
-];
-
-// TODO: 실제 등록한 4자리 PIN으로 교체
-const REGISTERED_PIN: [u8; 4] = [1, 2, 2, 1];
-
-const NOTE_C3_HZ: u32 = 131; // 도
-const NOTE_D3_HZ: u32 = 196; // 솔
-
-// TODO: 실제 AP 정보로 교체
-const WIFI_SSID: &str = "KCCI601";
-const WIFI_PASSWORD: &str = "@kcci601@";
-const WIFI_RETRY_INTERVAL: Duration = Duration::from_secs(5); // 일단 짧게, 안정화되면 늘릴 것
-
- // server infos
-const SERVER_ADDR: Ipv4Address = Ipv4Address::new(34, 168, 134, 105);
-const SERVER_PORT: u16 = 8080;
-const SERVER_HOST_HEADER: &str = "34.168.134.105:8080";
-
-type SharedControl = Mutex<NoopRawMutex, cyw43::Control<'static>>;
-
-static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
-
-enum AuthOutcome {
-    Empty,
-    Success,
-    WrongPin,
-    RhythmAnomaly(f32),
-}
-
-#[embassy_executor::task]
-async fn cyw43_task(
-    runner: cyw43::Runner<'static, cyw43::SpiBus<Output<'static>, PioSpi<'static, PIO0, 0>>, cyw43::Cyw43439>,
-) -> ! {
-    runner.run().await
-}
-
- #[embassy_executor::task]
-async fn net_task(mut runner: embassy_net::Runner<'static, cyw43::NetDriver<'static>>) -> ! {
-    runner.run().await
-}
-
-#[embassy_executor::task]
-async fn wifi_task(control: &'static SharedControl, stack: Stack<'static>) {
-    loop {
-        if !WIFI_CONNECTED.load(Ordering::Relaxed) {
-            let result = {
-                let mut ctrl = control.lock().await;
-                ctrl.join(WIFI_SSID, JoinOptions::new(WIFI_PASSWORD.as_bytes())).await
-            };
-            match result {
-                Ok(()) => {
-                    defmt::info!("wifi joined, waiting for DHCP...");
-                    stack.wait_config_up().await;
-                    WIFI_CONNECTED.store(true, Ordering::Relaxed);
-                    defmt::info!("wifi connected, ip acquired");
-                    let mut ctrl = control.lock().await;
-                    for _ in 0..2 {
-                        ctrl.gpio_set(0, true).await;
-                        Timer::after(Duration::from_millis(80)).await;
-                        ctrl.gpio_set(0, false).await;
-                        Timer::after(Duration::from_millis(80)).await;
-                    }
-                }
-                Err(_) => {
-                    defmt::warn!("wifi join failed, retry later");
-                }
-            }
-        }
-        Timer::after(WIFI_RETRY_INTERVAL).await;
-    }
-}
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
@@ -170,11 +96,24 @@ async fn main(spawner: Spawner) {
     let control: &'static SharedControl = CONTROL.init(Mutex::new(control));
     spawner.spawn(wifi_task(control, stack).unwrap());
 
-
     let mut uart_tx = UartTx::new_blocking(p.UART0, p.PIN_0, UartConfig::default());
 
     // --- 부저 (GP11 = PWM_SLICE5 채널B) ---
     let mut buzzer = Pwm::new_output_b(p.PWM_SLICE5, p.PIN_11, PwmConfig::default());
+
+    // --- OLED (SPI0: CLK=GP6, MOSI=GP7, CS=GP5, DC=GP2, RST=GP3) ---
+    let mut oled_rst = Output::new(p.PIN_3, Level::Low);
+    Timer::after(Duration::from_millis(10)).await;
+    oled_rst.set_high();
+    Timer::after(Duration::from_millis(10)).await;
+
+    let oled_dc = Output::new(p.PIN_2, Level::Low);
+    let oled_cs = Output::new(p.PIN_5, Level::High);
+    let spi = Spi::new_blocking_txonly(p.SPI0, p.PIN_6, p.PIN_7, SpiConfig::default());
+    let spi_dev = ExclusiveDevice::new_no_delay(spi, oled_cs).unwrap();
+    let oled_interface = SPIInterface::new(spi_dev, oled_dc);
+    let mut display = oled::init_display(oled_interface).unwrap();
+    oled::render_lines(&mut display, "keystroke-cadence", "OLED ready").unwrap();
 
     // --- 키패드 ---
     let mut row_pins = [
@@ -200,7 +139,6 @@ async fn main(spawner: Spawner) {
     let mut recording = false;
 
     loop {
-
         let scanned = scan_matrix(&mut row_pins, &col_pins).await;
         let now = Instant::now().as_millis();
 
@@ -215,7 +153,7 @@ async fn main(spawner: Spawner) {
                         &mut press_ts,
                         &mut digits,
                         control,
-                        &mut uart_tx
+                        &mut uart_tx,
                     )
                         .await;
                 }
@@ -239,7 +177,7 @@ async fn main(spawner: Spawner) {
                             &mut buzzer,
                             stack,
                         )
-                        .await;
+                            .await;
                         recording = false;
                     }
                 }
@@ -250,254 +188,4 @@ async fn main(spawner: Spawner) {
 
         Timer::after(Duration::from_micros(200)).await;
     }
-}
-
-async fn handle_key(
-    k: char,
-    press_time: u64,
-    recording: &mut bool,
-    press_ts: &mut Vec<u64, MAX_DIGITS>,
-    digits: &mut Vec<u8, MAX_DIGITS>,
-    control: &'static SharedControl,
-    uart_tx: &mut UartTx<'static, embassy_rp::uart::Blocking>,
-) {
-    match k {
-        '*' => {
-            press_ts.clear();
-            digits.clear();
-            *recording = true;
-            control.lock().await.gpio_set(0, true).await;
-            let _ = uart_tx.blocking_write(b"TEST\n");
-        }
-        '#' => {
-            // release 시점에서 최종 처리 (메인 루프의 None 분기에서 처리됨)
-        }
-        c if c.is_ascii_digit() && *recording => {
-            if !press_ts.is_full() {
-                let _ = press_ts.push(press_time);
-            }
-            if !digits.is_full() {
-                let _ = digits.push(c as u8 - b'0');
-            }
-        }
-        _ => {
-            // UNUSED 키 등은 무시
-        }
-    }
-}
-
-async fn handle_submit(
-    press_ts: &mut Vec<u64, MAX_DIGITS>,
-    release_ts: &mut Vec<u64, MAX_DIGITS>,
-    digits: &mut Vec<u8, MAX_DIGITS>,
-    uart_tx: &mut UartTx<'static, embassy_rp::uart::Blocking>,
-    control: &'static SharedControl,
-    buzzer: &mut Pwm<'static>,
-    stack: Stack<'static>,
-) {
-    let outcome = send_and_reset(press_ts, release_ts, digits, uart_tx).await;
-    match outcome {
-        AuthOutcome::Success => {
-            defmt::info!("access granted");
-            control.lock().await.gpio_set(0, false).await;
-            play_success_tone(buzzer).await;
-            log_event(stack, true, false, false, None).await;
-        }
-        AuthOutcome::WrongPin => {
-            defmt::warn!("PIN mismatch");
-            blink_anomaly(control).await;
-            play_fail_tone(buzzer).await;
-            log_event(stack, false, true, false, None).await;
-        }
-        AuthOutcome::RhythmAnomaly(error) => {
-            defmt::warn!("cadence anomaly, reconstruction error = {}", error);
-            blink_anomaly(control).await;
-            play_fail_tone(buzzer).await;
-            log_event(stack, false, false, true, Some(error)).await;
-        }
-        AuthOutcome::Empty => {
-            control.lock().await.gpio_set(0, false).await;
-        }
-    }
-}
-
-async fn send_and_reset(
-    press_ts: &mut Vec<u64, MAX_DIGITS>,
-    release_ts: &mut Vec<u64, MAX_DIGITS>,
-    digits: &mut Vec<u8, MAX_DIGITS>,
-    uart_tx: &mut UartTx<'static, embassy_rp::uart::Blocking>,
-) -> AuthOutcome {
-    let n = press_ts.len().min(release_ts.len());
-    if n == 0 {
-        press_ts.clear();
-        release_ts.clear();
-        digits.clear();
-        return AuthOutcome::Empty;
-    }
-
-    let mut line: String<256> = String::new();
-    let _ = write!(line, "{}", n);
-
-    let mut dwells: Vec<u64, MAX_DIGITS> = Vec::new();
-    for i in 0..n {
-        let dwell = release_ts[i].wrapping_sub(press_ts[i]);
-        let _ = dwells.push(dwell);
-        let _ = write!(line, ",{}", dwell);
-    }
-    let mut intervals: Vec<u64, MAX_DIGITS> = Vec::new();
-    for i in 1..n {
-        let interval = press_ts[i].wrapping_sub(press_ts[i - 1]);
-        let _ = intervals.push(interval);
-        let _ = write!(line, ",{}", interval);
-    }
-    let _ = line.push('\n');
-    let _ = uart_tx.blocking_write(line.as_bytes());
-
-    // 등록된 PIN은 4자리 고정 — 자릿수부터 다르면 바로 오류 처리.
-    let pin_ok = n == 4
-        && digits.len() == 4
-        && (0..4).all(|i| digits[i] == REGISTERED_PIN[i]);
-
-    let outcome = if !pin_ok {
-        AuthOutcome::WrongPin
-    } else {
-        let mut raw = [0f32; model::FEATURE_LEN];
-        for i in 0..4 {
-            raw[i] = dwells[i] as f32;
-        }
-        for i in 0..3 {
-            raw[4 + i] = intervals[i] as f32;
-        }
-        let (anomalous, error) = model::is_anomalous(&raw);
-        if anomalous {
-            AuthOutcome::RhythmAnomaly(error)
-        } else {
-            AuthOutcome::Success
-        }
-    };
-
-    press_ts.clear();
-    release_ts.clear();
-    digits.clear();
-    outcome
-}
-
-async fn blink_anomaly(control: &'static SharedControl) {
-    for _ in 0..3 {
-        control.lock().await.gpio_set(0, true).await;
-        Timer::after(Duration::from_millis(100)).await;
-        control.lock().await.gpio_set(0, false).await;
-        Timer::after(Duration::from_millis(100)).await;
-    }
-}
-
-/// WiFi 연결 상태일 때만 이벤트를 서버(POST /events)로 전송.
-async fn log_event(
-    stack: Stack<'static>,
-    lock_unlocked: bool,
-    wrong_pin: bool,
-    wrong_rhythm: bool,
-    error: Option<f32>,
-) {
-    if !WIFI_CONNECTED.load(Ordering::Relaxed) {
-        return;
-    }
-
-    let mut body: String<128> = String::new();
-    let _ = match error {
-        Some(e) => write!(
-            body,
-            "{{\"lock_unlocked\":{},\"wrong_pin\":{},\"wrong_rhythm\":{},\"reconstruction_error\":{},\"retry_count\":0}}",
-            lock_unlocked, wrong_pin, wrong_rhythm, e
-        ),
-        None => write!(
-            body,
-            "{{\"lock_unlocked\":{},\"wrong_pin\":{},\"wrong_rhythm\":{},\"reconstruction_error\":null,\"retry_count\":0}}",
-            lock_unlocked, wrong_pin, wrong_rhythm
-        ),
-    };
-
-    let mut request: String<384> = String::new();
-    let _ = write!(
-        request,
-        "POST /events HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        SERVER_HOST_HEADER,
-        body.len(),
-        body
-    );
-
-    let mut rx_buffer = [0u8; 256];
-    let mut tx_buffer = [0u8; 512];
-    let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
-    socket.set_timeout(Some(Duration::from_secs(5)));
-
-    if socket.connect((SERVER_ADDR, SERVER_PORT)).await.is_err() {
-        defmt::warn!("db log: connect failed");
-        return;
-    }
-
-    if socket.write_all(request.as_bytes()).await.is_err() {
-        defmt::warn!("db log: write failed");
-        return;
-    }
-
-    let mut resp = [0u8; 32];
-    match socket.read(&mut resp).await {
-        Ok(n) if n > 0 => defmt::info!("db log: sent ({} byte response)", n),
-        _ => defmt::warn!("db log: no response"),
-    }
-}
-fn tone_config(freq_hz: u32) -> PwmConfig {
-    let clock_freq_hz = embassy_rp::clocks::clk_sys_freq();
-    let divider: u8 = 125;
-    let top = (clock_freq_hz / (freq_hz * divider as u32)).saturating_sub(1) as u16;
-    let mut c = PwmConfig::default();
-    c.divider = divider.into();
-    c.top = top;
-    c.compare_b = top / 8; // 낮은 듀티비 = 조용한 음량
-    c
-}
-
-async fn play_tone(buzzer: &mut Pwm<'static>, freq_hz: u32, duration_ms: u64) {
-    let cfg = tone_config(freq_hz);
-    buzzer.set_config(&cfg);
-    Timer::after(Duration::from_millis(duration_ms)).await;
-    let mut off = cfg.clone();
-    off.compare_b = 0;
-    buzzer.set_config(&off);
-    Timer::after(Duration::from_millis(30)).await;
-}
-
-async fn play_success_tone(buzzer: &mut Pwm<'static>) {
-    play_tone(buzzer, NOTE_C3_HZ, 120).await;
-    play_tone(buzzer, NOTE_D3_HZ, 160).await;
-}
-
-async fn play_fail_tone(buzzer: &mut Pwm<'static>) {
-    for _ in 0..3 {
-        play_tone(buzzer, NOTE_C3_HZ, 90).await;
-    }
-}
-
-async fn scan_matrix(
-    row_pins: &mut [Output<'static>; ROWS],
-    col_pins: &[Input<'static>; COLS],
-) -> Option<char> {
-    for (r, row) in row_pins.iter_mut().enumerate() {
-        row.set_high();
-        Timer::after(Duration::from_micros(5)).await;
-
-        for (c, col) in col_pins.iter().enumerate() {
-            if col.is_high() {
-                row.set_low();
-                let k = KEYMAP[r][c];
-                if k == UNUSED {
-                    return None;
-                }
-                return Some(k);
-            }
-        }
-        row.set_low();
-    }
-    None
 }
