@@ -77,3 +77,6 @@ pub const SERVER_HOST_HEADER: &str = "34.168.134.105:8080";
 pub type SharedControl = Mutex<NoopRawMutex, cyw43::Control<'static>>;
 
 pub static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
+
+pub const ACTIVE_POLL_INTERVAL: Duration = Duration::from_micros(200);
+pub const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(20);

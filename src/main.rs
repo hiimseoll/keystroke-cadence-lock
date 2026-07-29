@@ -15,6 +15,7 @@ mod model;
 mod types;
 mod wifi;
 mod oled;
+mod led;
 
 use cyw43::aligned_bytes;
 use cyw43_pio::{DEFAULT_CLOCK_DIVIDER, PioSpi};
@@ -38,7 +39,10 @@ use ssd1306::I2CDisplayInterface;
 
 use auth::handle_submit;
 use keypad::{handle_key, scan_matrix};
-use types::{AuthMode, LockoutState, SharedControl, DEBOUNCE_MS, MAX_DIGITS, WIFI_CONNECTED};
+use types::{
+    AuthMode, LockoutState, SharedControl, ACTIVE_POLL_INTERVAL, DEBOUNCE_MS, IDLE_POLL_INTERVAL,
+    MAX_DIGITS, WIFI_CONNECTED,
+};
 use wifi::{cyw43_task, net_task, wifi_task};
 
 bind_interrupts!(struct Irqs {
@@ -222,6 +226,12 @@ async fn main(spawner: Spawner) {
             }
         }
 
-        Timer::after(Duration::from_micros(200)).await;
+        let poll_interval = if recording {
+            ACTIVE_POLL_INTERVAL
+        }
+        else { // ready 상태에서 scan 주기 늦춤 -> 전력 소모 줄이기
+            IDLE_POLL_INTERVAL
+        };
+        Timer::after(poll_interval).await;
     }
 }

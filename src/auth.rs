@@ -68,7 +68,7 @@ pub async fn handle_submit<DI>(
             show_failure(display, lockout).await;
         }
         AuthOutcome::Empty => {
-            control.lock().await.gpio_set(0, false).await;
+            crate::led::set(control, false).await;
         }
     }
 
@@ -89,6 +89,7 @@ async fn grant_access<DI>(
 ) where
     DI: WriteOnlyDataCommand,
 {
+    crate::led::set(control, false).await;
     control.lock().await.gpio_set(0, false).await;
     play_success_tone(buzzer).await;
     lockout.retries_left = MAX_RETRIES;
@@ -184,9 +185,9 @@ async fn send_and_reset(
 
 async fn blink_anomaly(control: &'static SharedControl) {
     for _ in 0..3 {
-        control.lock().await.gpio_set(0, true).await;
+        crate::led::set(control, true).await;
         Timer::after(Duration::from_millis(100)).await;
-        control.lock().await.gpio_set(0, false).await;
+        crate::led::set(control, false).await;
         Timer::after(Duration::from_millis(100)).await;
     }
 }

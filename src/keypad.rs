@@ -59,7 +59,7 @@ pub async fn handle_key<DI>(
             press_ts.clear();
             digits.clear();
             *recording = true;
-            control.lock().await.gpio_set(0, true).await;
+            crate::led::set(control, true).await;
             let _ = uart_tx.blocking_write(b"TEST\n");
             let wifi = WIFI_CONNECTED.load(Ordering::Relaxed);
             let _ = oled::render_screen(display, "INPUT", "retry left", lockout.retries_left, wifi, 0);

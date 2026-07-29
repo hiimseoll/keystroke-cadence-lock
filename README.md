@@ -126,6 +126,14 @@ S1, S2, S3, S4는 미사용.
 - `#`: dwell/interval 계산 → UART 전송 → PIN/리듬 판정 → LED·부저·OLED 피드백 → 버퍼 초기화
 - 녹음 중 `*` 재입력: 지금까지 값 버리고 재시작
 
+### 스캔 폴링 주기 (전력 절약)
+
+USB로 전원을 받고 있지만 배터리 구동 도어락을 모방한다는 전제라, 유휴 상태의 소비전력도 신경 쓴다. 메인 루프는 `recording` 여부에 따라 폴링 주기를 바꾼다 (`types::ACTIVE_POLL_INTERVAL`/`IDLE_POLL_INTERVAL`):
+- 녹음 중(`INPUT`): 200µs — 디바운스(`DEBOUNCE_MS=15ms`) 정확도를 위해 빠르게
+- 유휴(`READY`): 20ms — CPU가 깨어나는 횟수를 100배 이상 줄임, embassy 실행기가 대기 중엔 WFE로 재우기 때문에 실제 절전 효과가 있음
+
+RP2040의 진짜 딥슬립(dormant 모드)은 쓰지 않는다 — WiFi 칩이 RP2040의 클럭을 계속 필요로 해서 MCU를 완전히 재우면 WiFi 연결이 불안정해질 수 있고, 구현 난이도 대비 실익이 낮다고 판단했다.
+
 ### UART 전송 포맷 (GP0, 115200bps)
 ```
 <자릿수>,<dwell1>,<dwell2>,...,<dwellN>,<interval1>,...,<intervalN-1>\n
@@ -221,6 +229,8 @@ GP0(UART0 TX)은 스위치 배선에 쓰지 않는다 — 같은 핀을 겸용�
 
 `wifi_task`는 5초 주기로 `WIFI_CONNECTED`가 `false`일 때만 `join()`을 시도한다. 연결 끊김 감지는 아직 없음 (embassy-net 링크 상태 이벤트로 보완 예정). `join()` 성공 후 `stack.wait_config_up()`으로 DHCP까지 끝나야 `WIFI_CONNECTED = true`. 연결 성공 시 LED를 2번 깜빡여 프로브 없이도 확인 가능하게 했다.
 
+LED 제어는 `src/led.rs`의 `led::set()`을 통해 항상 `try_lock()`(non-blocking)으로만 시도한다 — `wifi_task`가 `join()` 중 락을 오래 잡고 있어도 락을 못 잡으면 LED 갱신만 건너뛰고 나머지(인증 로직, OLED, 부저)는 절대 안 막힌다. 자세한 배경은 트러블슈팅 기록 참고.
+
 ### TCP/HTTP 클라이언트 (log_event)
 
 HTTP 클라이언트 크레이트(reqwless 등) 없이 `TcpSocket`에 HTTP/1.1 POST를 직접 문자열로 만들어 전송한다. `WIFI_CONNECTED`가 `false`면 즉시 리턴 — WiFi 미연결이어도 LED/부저/OLED 피드백은 항상 동작하고 DB 로깅만 건너뛴다. `retry_count`는 `lockout.retries_left`의 실측값을 그대로 보낸다.
@@ -286,6 +296,7 @@ Qt6 커스텀 앱 대신 자체 호스팅 [ntfy](https://ntfy.sh)(8081번) + 공
 - **Cargo.lock 잔여물**: Cargo.toml을 여러 번 고치며 안 쓰는 옛 버전이 orphan으로 남아 에러 원인처럼 보인 적 있음. `rm Cargo.lock && cargo clean`으로 완전히 재해결하는 게 확실.
 - **UART 데이터 수신 안 됨**: 배선은 전기적으로 정상인데 데이터가 전혀 안 들어옴. 최소 테스트 코드로 UART만 격리해 코드 문제가 아님을 확인. 원인은 GP0(UART0 TX)를 Jetson 헤더의 반대쪽 핀에 잘못 연결한 것 — GPIO 번호와 헤더 물리적 위치가 다를 수 있음에 주의.
 - **I2C SDA/SCL 핀은 소프트웨어로 못 바꿈**: 처음 배선 계획에서 SCL=GP11/SDA=GP12로 잡았는데, RP2040은 각 GPIO의 I2C 역할(SDA vs SCL, I2C0 vs I2C1)이 실리콘에 고정돼 있어서(GP11=I2C1 SCL, GP12=I2C0 SDA — 서로 다른 버스) 이 조합 자체가 컴파일이 안 됨. SDA/SCL은 항상 같은 I2C 인스턴스 소속 핀 쌍(예: GP10=I2C1 SDA + GP11=I2C1 SCL)으로만 구성 가능. 직결 배선 순서를 고정하고 싶으면 GPIO 번호 자체를 그 순서에 맞는 조합으로 골라야 하고, 임의 조합이 꼭 필요하면 소프트웨어 비트뱅잉 I2C가 유일한 우회 방법.
+- **WiFi 연결 전엔 키 입력이 전혀 반응 없음**: 전원 인가 후 "wifi ok"가 뜨기 전까지 키패드를 눌러도 LED/OLED/부저 아무 반응이 없었음. 원인은 `wifi_task`가 `join()` 시도 전체 기간 동안 `cyw43::Control` Mutex 락을 잡고 있는데, `handle_key`/`handle_submit`의 LED 제어 코드가 `control.lock().await`로 블로킹 대기를 해서였음 — 단일 태스크 메인 루프라 이 대기 지점에서 걸리면 키 스캔부터 OLED 갱신까지 전부 멈춤 (LED만의 문제가 아니라 입력 파이프라인 전체가 막힘). `try_lock()`(non-blocking)으로 바꿔서, 락을 못 잡으면 LED 갱신만 건너뛰고 나머지는 절대 안 막히도록 해결 (`src/led.rs`).
 
 ### 서버/인프라
 
