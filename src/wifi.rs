@@ -149,7 +149,7 @@ async fn flush_event_buffer(stack: Stack<'static>) {
     }
 }
 
-/// 서버(POST /events)로 이벤트 한 건 전송. 성공하면 true. `delay_secs`는 실제 발생
+/// 서버(POST /events)로 이벤트 한 건 전송. 성공하면 true. 'delay_secs'는 실제 발생
 /// 후 얼마나 지나서 보내는지(버퍼링된 경우) — 서버가 event_at을 보정하는 데 쓴다.
 async fn send_event(
     stack: Stack<'static>,
