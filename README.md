@@ -233,11 +233,17 @@ LED 제어는 `src/led.rs`의 `led::set()`을 통해 항상 `try_lock()`(non-blo
 
 ### TCP/HTTP 클라이언트 (log_event)
 
-HTTP 클라이언트 크레이트(reqwless 등) 없이 `TcpSocket`에 HTTP/1.1 POST를 직접 문자열로 만들어 전송한다. `WIFI_CONNECTED`가 `false`면 즉시 리턴 — WiFi 미연결이어도 LED/부저/OLED 피드백은 항상 동작하고 DB 로깅만 건너뛴다. `retry_count`는 `lockout.retries_left`의 실측값을 그대로 보낸다.
+HTTP 클라이언트 크레이트(reqwless 등) 없이 `TcpSocket`에 HTTP/1.1 POST를 직접 문자열로 만들어 전송한다. WiFi 미연결이어도 LED/부저/OLED 피드백은 항상 동작하고 DB 로깅만 별도로 처리된다 (아래 오프라인 버퍼링 참고). `retry_count`는 `lockout.retries_left`의 실측값을 그대로 보낸다.
 
 연결 수립(`connect()`)과 연결 후 통신 양쪽 다 5초 타임아웃을 건다 — 연결 수립은 `embassy-futures`의 `select`로 `connect()`와 타이머를 경합시켜서, 통신 자체는 `TcpSocket::set_timeout`으로 (자세한 배경은 트러블슈팅 기록 참고, 처음엔 연결 수립 쪽에 타임아웃이 없어서 메인 루프가 무한정 멈추는 버그가 있었음).
 
 로깅이 메인 루프 안에서 순차 실행돼서, 서버 응답이 느리거나 타임아웃되면 다음 키 스캔이 잠깐 멈춘다. 지금 스케일에선 문제없어 별도 태스크 분리는 보류.
+
+### 오프라인 이벤트 버퍼링
+
+WiFi 미연결 상태에서 발생한 이벤트는 그냥 버리지 않고 `types::EVENT_BUFFER`(최대 `EVENT_BUFFER_CAPACITY=10`개, `heapless::Deque` 기반 링 버퍼, `CriticalSectionRawMutex`로 보호)에 쌓아둔다 — 가득 차면 가장 오래된 것부터 버린다. RAM에만 있어서 전원이 끊기거나 재부팅되면 유실된다 (플래시 영구 저장은 보류된 아이디어로 기록).
+
+각 이벤트는 발생 시각을 `Instant::now()`(모노토닉, RTC 불필요)로 같이 저장한다. `wifi_task`가 연결된 상태에서 루프를 돌 때마다(5초 주기, 버퍼 비어있으면 즉시 반환이라 부담 없음) `flush_event_buffer()`로 버퍼를 순서대로 비운다 — 전송 시 "발생 후 몇 초 지났는지"(`delay_secs`)를 같이 보내고, 서버가 `받은 시각 - delay_secs`로 `event_at`을 보정한다. 전송에 실패하면 그 이벤트를 버퍼 앞쪽에 다시 넣고 이번 플러시는 중단, 다음 주기에 이어서 재시도한다.
 
 ## 서버 및 알림
 
@@ -309,7 +315,7 @@ Qt6 커스텀 앱 대신 자체 호스팅 [ntfy](https://ntfy.sh)(8081번) + 공
 
 ## 현재 상태
 
-**하드웨어 제작 완성** (I2C OLED 전환까지 마무리, 추가 하드웨어 변경 계획 없음). 전체 파이프라인(키패드 → 온디바이스 CNN 추론 → PIN 비교/`AuthMode`(StrictAuthMode·DuressDetectMode)/재시도 제한 → 부저/OLED 피드백 → WiFi 연결 → 서버 로깅 → ntfy 알림)이 실기·서버·모바일 앱 전 구간 end-to-end로 동작 확인됐다. 정상 인증, PIN 오류, 리듬 이상(양쪽 모드), LOCKED 전환까지 OLED·서버 SQLite·휴대폰 알림 모두에서 확인.
+**하드웨어 제작 완성** (I2C OLED 전환까지 마무리, 추가 하드웨어 변경 계획 없음). 전체 파이프라인(키패드 → 온디바이스 CNN 추론 → PIN 비교/`AuthMode`(StrictAuthMode·DuressDetectMode)/재시도 제한 → 부저/OLED 피드백 → WiFi 연결 → 서버 로깅 → ntfy 알림)이 실기·서버·모바일 앱 전 구간 end-to-end로 동작 확인됐다. 정상 인증, PIN 오류, 리듬 이상(양쪽 모드), LOCKED 전환까지 OLED·서버 SQLite·휴대폰 알림 모두에서 확인. WiFi 미연결 중 발생한 이벤트를 버퍼링했다가 재연결 시 자동 전송하는 것까지 실기로 확인.
 
 데이터셋 1차 확정: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐 비율 약 5%(1/19). 가중치는 `src/model.rs`에 반영. 추가 수집/재학습은 보류.
 
@@ -322,7 +328,7 @@ Qt6 커스텀 앱 대신 자체 호스팅 [ntfy](https://ntfy.sh)(8081번) + 공
 
 보안 보완(우선순위 낮음): `POST /events` 인증 부재(공유 시크릿 헤더 등 필요), ntfy 토픽명이 추측 가능한 문자열(랜덤화 고려).
 
-선택 사항: WiFi 링크 끊김 감지 및 재연결 보완.
+선택 사항: WiFi 링크 끊김 감지 및 재연결 보완, `send_event`가 응답 바이트 유무가 아니라 실제 HTTP 상태 코드(204)를 확인하도록 보완, 오프라인 버퍼 플래시 재시도 로직 검토(플래시 영구 저장은 보류된 아이디어로).
 
 ## 보류된 아이디어
 
