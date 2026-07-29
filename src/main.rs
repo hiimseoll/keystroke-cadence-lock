@@ -135,7 +135,11 @@ async fn main(spawner: Spawner) {
     // --- OLED (I2C1: SDA=GP10, SCL=GP11 / GP12=VCC 점프, GP13=GND 점프, 둘 다 Input으로 절대 미구동) ---
     let _oled_vcc_pin = Input::new(p.PIN_12, Pull::None);
     let _oled_gnd_pin = Input::new(p.PIN_13, Pull::None);
-    let i2c = I2c::new_blocking(p.I2C1, p.PIN_11, p.PIN_10, I2cConfig::default());
+    let i2c = I2c::new_blocking(p.I2C1, p.PIN_11, p.PIN_10, {
+        let mut cfg = I2cConfig::default();
+        cfg.frequency = 400_000;
+        cfg
+    });
     let oled_interface = I2CDisplayInterface::new(i2c);
     let mut display = oled::init_display(oled_interface).unwrap();
     let mut lockout = LockoutState::new();

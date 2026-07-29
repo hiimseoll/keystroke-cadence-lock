@@ -101,7 +101,7 @@ BOOT2 바이너리는 `embassy-rp`의 `boot2-w25q080` feature가 제공한다. b
 
 ## 데이터 수집 프로토콜
 
-### 키 매핑 (물리 배치: S1~4 / S5~8 / S9~12 / S13~16, 각 행 4개)
+### 키 매핑 (물리 배치: S1~4 / S5~8 / S9 ~ 12 / S13~16, 각 행 4개)
 
 | 물리 스위치 | 값 |
 |---|---|
@@ -212,7 +212,7 @@ GP0(UART0 TX)은 스위치 배선에 쓰지 않는다 — 같은 핀을 겸용�
 
 0.96인치 SSD1306(128x64)에 `ssd1306` + `embedded-graphics` + `display-interface-i2c`로 그린다. `Ssd1306<DI, ...>`가 인터페이스 타입 `DI`에 대해 제네릭이라 SPI/I2C 어느 쪽이든 재사용 가능 — 실제로 처음엔 SPI(`display-interface-spi` + `embedded-hal-bus`의 `ExclusiveDevice`로 CS 결합)로 브링업했다가, `oled.rs`는 전혀 안 건드리고 `main.rs`의 버스 초기화/`interface` 생성부만 교체해서 I2C로 넘어왔다.
 
-`init_display()`에서 `DisplayRotation::Rotate180`(실장 방향에 맞춤)과 `display.set_brightness(Brightness::BRIGHTEST)`를 설정한다 — SSD1306은 컨트롤러 자체에 contrast 레지스터가 있어서 전원과 무관하게 소프트웨어로 밝기 조절 가능.
+`init_display()`에서 `DisplayRotation::Rotate180`(실장 방향에 맞춤)과 `display.set_brightness(Brightness::BRIGHTEST)`를 설정한다 — SSD1306은 컨트롤러 자체에 contrast 레지스터가 있어서 전원과 무관하게 소프트웨어로 밝기 조절 가능. I2C 클럭은 기본 100kHz 대신 400kHz(Fast mode)로 올려서 화면 갱신 시간을 줄였다 (이유는 트러블슈팅 기록 참고 — 리듬 측정 정확도와 직결된 문제였음).
 
 화면 구성(위→아래, 가운데정렬):
 - 우측 상단: WiFi 상태(연결 시만 "wifi ok", 작게)
@@ -306,6 +306,7 @@ Qt6 커스텀 앱 대신 자체 호스팅 [ntfy](https://ntfy.sh)(8081번) + 공
 - **I2C SDA/SCL 핀은 소프트웨어로 못 바꿈**: 처음 배선 계획에서 SCL=GP11/SDA=GP12로 잡았는데, RP2040은 각 GPIO의 I2C 역할(SDA vs SCL, I2C0 vs I2C1)이 실리콘에 고정돼 있어서(GP11=I2C1 SCL, GP12=I2C0 SDA — 서로 다른 버스) 이 조합 자체가 컴파일이 안 됨. SDA/SCL은 항상 같은 I2C 인스턴스 소속 핀 쌍(예: GP10=I2C1 SDA + GP11=I2C1 SCL)으로만 구성 가능. 직결 배선 순서를 고정하고 싶으면 GPIO 번호 자체를 그 순서에 맞는 조합으로 골라야 하고, 임의 조합이 꼭 필요하면 소프트웨어 비트뱅잉 I2C가 유일한 우회 방법.
 - **WiFi 연결 전엔 키 입력이 전혀 반응 없음**: 전원 인가 후 "wifi ok"가 뜨기 전까지 키패드를 눌러도 LED/OLED/부저 아무 반응이 없었음. 원인은 `wifi_task`가 `join()` 시도 전체 기간 동안 `cyw43::Control` Mutex 락을 잡고 있는데, `handle_key`/`handle_submit`의 LED 제어 코드가 `control.lock().await`로 블로킹 대기를 해서였음 — 단일 태스크 메인 루프라 이 대기 지점에서 걸리면 키 스캔부터 OLED 갱신까지 전부 멈춤 (LED만의 문제가 아니라 입력 파이프라인 전체가 막힘). `try_lock()`(non-blocking)으로 바꿔서, 락을 못 잡으면 LED 갱신만 건너뛰고 나머지는 절대 안 막히도록 해결 (`src/led.rs`).
 - **WiFi 연결 직후 PIN 정답 입력 시 시스템이 완전히 멈춤**: 위 버그를 고친 뒤에도, "PIN이 맞으면 멈추고 틀리면 정상 동작"하는 증상이 남아있었음. 원인 추적: PIN이 틀리면 `send_and_reset`이 CNN 추론을 건너뛰고 바로 반환되지만, PIN이 맞으면 리듬 판정(forward pass)까지 돌아서 `log_event` 도달이 조금 늦어짐 — 그 사이 마침 `WIFI_CONNECTED`가 `true`로 막 바뀌면 `log_event`가 실제로 서버에 TCP 연결을 시도하게 됨. 그런데 `TcpSocket::connect()`는 연결 수립(SYN) 단계 자체엔 타임아웃이 없음(기존에 걸어둔 `set_timeout(5초)`는 "연결 후 데이터가 안 올 때"만 적용, 최초 연결 시도는 대상이 아님). WiFi/DHCP가 막 끝난 직후는 ARP/링크가 완전히 안정되기 전이라 첫 연결 시도가 응답을 못 받고 무한정 대기할 수 있었고, 이게 메인 루프 전체를 멈춤 — WiFi 락 버그와 같은 패턴(어딘가의 무한 대기가 싱글 태스크 전체를 막음). `embassy-futures`의 `select`로 `connect()`와 5초 타이머를 경합시켜 명시적 타임아웃을 걸어 해결.
+- **StrictAuthMode에서 리듬 인증이 계속 거부됨**: 체감상 평소와 같은 리듬으로 입력했는데도 `reconstruction_error`가 0.8, 0.9대로 임계값(0.575790)을 꾸준히 넘겨 거부됨. 원인은 OLED UI 추가 이후 생긴 타이밍 왜곡 — 숫자 키를 누를 때마다 `*` 개수를 실시간으로 키우려고 `handle_key` 안에서 `oled::render_screen()`을 동기적으로(`.await`) 기다리는데, I2C로 화면을 다시 그리는 몇 ms~수십 ms 동안 메인 루프가 다음 스캔을 못 함. 그 사이에 키를 떼거나(release 감지 지연 → dwell 과대측정) 다음 키를 누르면(press 감지 지연 → interval 과대측정) 실제보다 값이 부풀려짐. 학습 데이터는 OLED가 없던 시절(UART만 있던 때) 수집한 거라 이 지연이 반영 안 돼있었음. I2C 클럭을 기본 100kHz에서 400kHz(Fast mode)로 올려 화면 갱신 시간을 줄이는 것으로 완화. 근본적으로는 화면 렌더링을 스캔 루프에서 분리하는(별도 태스크) 게 더 확실하지만, 지금은 이 정도로 충분히 해결됨.
 
 ### 서버/인프라
 
