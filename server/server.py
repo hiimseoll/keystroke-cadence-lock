@@ -75,7 +75,7 @@ def maybe_notify(data: dict) -> None:
         notify(
             "keystroke-wrong-rhythm",
             "리듬 이상 (문 열림)",
-            f"PIN은 맞았지만 리듬이 평소와 다릅니다.{pct_text} 문은 열렸습니다.",
+            f"PIN은 맞았지만 리듬이 평소와 다릅니다.{pct_text} 문은 열렸습니다git commit -m "feat: differentiate duress ntfy messages, express rhythm deviation as multiplier".",
         )
     elif lock_unlocked:
         notify("keystroke-lock-unlocked", "문 열림", "정상적으로 문이 열렸습니다.")
