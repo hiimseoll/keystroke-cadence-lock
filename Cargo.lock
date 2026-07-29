@@ -1055,6 +1055,7 @@ dependencies = [
  "defmt 1.1.1",
  "defmt-rtt",
  "display-interface",
+ "display-interface-i2c",
  "display-interface-spi",
  "embassy-executor",
  "embassy-net",

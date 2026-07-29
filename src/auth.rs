@@ -113,7 +113,8 @@ where
             Timer::after(Duration::from_secs(1)).await;
         }
         lockout.retries_left = MAX_RETRIES;
-    } else {
+    }
+    else {
         let _ = oled::render_screen(display, "AUTH FAILED", "retry left", lockout.retries_left, wifi, 0);
         Timer::after(Duration::from_secs(RESULT_DISPLAY_SECS)).await;
     }
@@ -158,7 +159,8 @@ async fn send_and_reset(
 
     let outcome = if !pin_ok {
         AuthOutcome::WrongPin
-    } else {
+    }
+    else {
         let mut raw = [0f32; model::FEATURE_LEN];
         for i in 0..4 {
             raw[i] = dwells[i] as f32;

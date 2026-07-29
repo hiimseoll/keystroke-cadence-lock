@@ -28,10 +28,11 @@ pub fn init_display<DI>(interface: DI) -> Result<Oled<DI>, DisplayError>
 where
     DI: WriteOnlyDataCommand,
 {
-    let mut display = Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate0)
+    let mut display = Ssd1306::new(interface, DisplaySize128x64, DisplayRotation::Rotate180)
         .into_buffered_graphics_mode();
     display.init()?;
     display.clear(BinaryColor::Off)?;
+    display.set_brightness(Brightness::BRIGHTEST)?; // DIMMEST / DIM / NORMAL / BRIGHT / BRIGHTEST
     display.flush()?;
     Ok(display)
 }

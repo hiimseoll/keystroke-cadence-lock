@@ -36,7 +36,7 @@ cargo run
 - 키패드: 4x4 매트릭스, row=GP20/21/22/26, col=GP19/18/17/16
 - UART0 TX: GP0 (Jetson Nano 또는 USB-시리얼 변환기로 데이터 전송)
 - 부저: GP28 (PWM_SLICE6 채널A), 인증 결과 피드백음 출력
-- OLED: 0.96인치 SPI SSD1306(128x64), CLK=GP6/MOSI=GP7/CS=GP5/DC=GP8/RST=GP9, VCC는 3V3(OUT)에서 점퍼로 배선
+- OLED: 0.96인치 I2C SSD1306(128x64), SDA=GP10/SCL=GP11(I2C1), GP12=VCC 점프용/GP13=GND 점프용(둘 다 Input으로 미구동), 180도 회전 적용
 - 인증 모드 스위치: GND가 공통인 3핀 스위치, GP1/GP2(둘 다 내부 풀업) — 아래 "인증 모드 선택" 참고
 
 ## 툴체인
@@ -174,7 +174,7 @@ PyTorch `CadenceAutoencoder.forward()`와 연산 순서·flatten 방식(channel-
 
 **PIN이 하드 게이트, 리듬은 소프트 신호(duress detection)라는 게 핵심 설계 방향이다.** `WrongPin`만 문을 거부하고 재시도 횟수를 차감한다. `RhythmAnomaly`(PIN은 맞는데 리듬만 다름)는 `Success`와 동일하게 문을 열고 재시도 횟수도 리셋한다 — LED·부저·OLED가 정상 성공과 완전히 동일하게 동작한다(`grant_access` 공용 함수). 차이는 서버에만 남는다: `wrong_rhythm=1` 로깅 + ntfy 알림. 강요당한 상황에서 문을 거부하면 위험이 커지고, 겉으로 티가 나면 옆에서 지켜보는 사람이 눈치챌 수 있어서 이 두 가지를 감춰야 한다는 게 전제다.
 
-부저(GP28, PWM, 낮은음·낮은 듀티비):
+부저(GP28, PWM, 50% 듀티비로 최대 음량):
 - 성공(`Success`/`RhythmAnomaly` 공통): 도(C3, 131Hz) → 솔(G3, 196Hz)
 - 실패(`WrongPin`, 또는 `StrictAuthMode`의 `RhythmAnomaly`): 도(C3) 3회
 - 키 입력 중 소리 없음, `#` 완료 시점에만 재생
@@ -202,7 +202,9 @@ GP0(UART0 TX)은 스위치 배선에 쓰지 않는다 — 같은 핀을 겸용�
 
 ## OLED UI (src/oled.rs)
 
-0.96인치 SSD1306(128x64)에 `ssd1306` + `embedded-graphics` + `display-interface-spi`로 그린다. `Ssd1306<DI, ...>`가 인터페이스 타입 `DI`에 대해 제네릭이라 SPI/I2C 어느 쪽이든 재사용 가능 — I2C로 바꿀 경우 `main.rs`의 버스 초기화와 `interface` 생성 한 줄만 교체하면 된다. embassy-rp의 `Spi`는 `SpiBus`만 구현해서 `embedded-hal-bus`의 `ExclusiveDevice`로 CS 핀을 결합해 `SpiDevice`로 만든다.
+0.96인치 SSD1306(128x64)에 `ssd1306` + `embedded-graphics` + `display-interface-i2c`로 그린다. `Ssd1306<DI, ...>`가 인터페이스 타입 `DI`에 대해 제네릭이라 SPI/I2C 어느 쪽이든 재사용 가능 — 실제로 처음엔 SPI(`display-interface-spi` + `embedded-hal-bus`의 `ExclusiveDevice`로 CS 결합)로 브링업했다가, `oled.rs`는 전혀 안 건드리고 `main.rs`의 버스 초기화/`interface` 생성부만 교체해서 I2C로 넘어왔다.
+
+`init_display()`에서 `DisplayRotation::Rotate180`(실장 방향에 맞춤)과 `display.set_brightness(Brightness::BRIGHTEST)`를 설정한다 — SSD1306은 컨트롤러 자체에 contrast 레지스터가 있어서 전원과 무관하게 소프트웨어로 밝기 조절 가능.
 
 화면 구성(위→아래, 가운데정렬):
 - 우측 상단: WiFi 상태(연결 시만 "wifi ok", 작게)
@@ -283,6 +285,7 @@ Qt6 커스텀 앱 대신 자체 호스팅 [ntfy](https://ntfy.sh)(8081번) + 공
   ```
 - **Cargo.lock 잔여물**: Cargo.toml을 여러 번 고치며 안 쓰는 옛 버전이 orphan으로 남아 에러 원인처럼 보인 적 있음. `rm Cargo.lock && cargo clean`으로 완전히 재해결하는 게 확실.
 - **UART 데이터 수신 안 됨**: 배선은 전기적으로 정상인데 데이터가 전혀 안 들어옴. 최소 테스트 코드로 UART만 격리해 코드 문제가 아님을 확인. 원인은 GP0(UART0 TX)를 Jetson 헤더의 반대쪽 핀에 잘못 연결한 것 — GPIO 번호와 헤더 물리적 위치가 다를 수 있음에 주의.
+- **I2C SDA/SCL 핀은 소프트웨어로 못 바꿈**: 처음 배선 계획에서 SCL=GP11/SDA=GP12로 잡았는데, RP2040은 각 GPIO의 I2C 역할(SDA vs SCL, I2C0 vs I2C1)이 실리콘에 고정돼 있어서(GP11=I2C1 SCL, GP12=I2C0 SDA — 서로 다른 버스) 이 조합 자체가 컴파일이 안 됨. SDA/SCL은 항상 같은 I2C 인스턴스 소속 핀 쌍(예: GP10=I2C1 SDA + GP11=I2C1 SCL)으로만 구성 가능. 직결 배선 순서를 고정하고 싶으면 GPIO 번호 자체를 그 순서에 맞는 조합으로 골라야 하고, 임의 조합이 꼭 필요하면 소프트웨어 비트뱅잉 I2C가 유일한 우회 방법.
 
 ### 서버/인프라
 
@@ -291,7 +294,7 @@ Qt6 커스텀 앱 대신 자체 호스팅 [ntfy](https://ntfy.sh)(8081번) + 공
 
 ## 현재 상태
 
-**하드웨어 제작 1차 완성** (추후 I2C OLED로 교체하는 것 외에는 추가 하드웨어 변경 계획 없음). 전체 파이프라인(키패드 → 온디바이스 CNN 추론 → PIN 비교/`AuthMode`(StrictAuthMode·DuressDetectMode)/재시도 제한 → 부저/OLED 피드백 → WiFi 연결 → 서버 로깅 → ntfy 알림)이 실기·서버·모바일 앱 전 구간 end-to-end로 동작 확인됐다. 정상 인증, PIN 오류, 리듬 이상(양쪽 모드), LOCKED 전환까지 OLED·서버 SQLite·휴대폰 알림 모두에서 확인.
+**하드웨어 제작 완성** (I2C OLED 전환까지 마무리, 추가 하드웨어 변경 계획 없음). 전체 파이프라인(키패드 → 온디바이스 CNN 추론 → PIN 비교/`AuthMode`(StrictAuthMode·DuressDetectMode)/재시도 제한 → 부저/OLED 피드백 → WiFi 연결 → 서버 로깅 → ntfy 알림)이 실기·서버·모바일 앱 전 구간 end-to-end로 동작 확인됐다. 정상 인증, PIN 오류, 리듬 이상(양쪽 모드), LOCKED 전환까지 OLED·서버 SQLite·휴대폰 알림 모두에서 확인.
 
 데이터셋 1차 확정: 정상 샘플 약 100개, 타인 모방 샘플 19개(2명) 기준 오탐 비율 약 5%(1/19). 가중치는 `src/model.rs`에 반영. 추가 수집/재학습은 보류.
 
@@ -299,9 +302,8 @@ Qt6 커스텀 앱 대신 자체 호스팅 [ntfy](https://ntfy.sh)(8081번) + 공
 
 ## 다음 단계
 
-1. (선택) I2C OLED로 교체 — `oled.rs`는 인터페이스 제네릭이라 `main.rs`의 버스 초기화/`interface` 생성부만 교체하면 됨
-2. 모델 검증 보강 — 모방 데이터 추가 수집 및 재평가
-3. 보고서 및 발표자료 작성
+1. 모델 검증 보강 — 모방 데이터 추가 수집 및 재평가
+2. 보고서 및 발표자료 작성
 
 보안 보완(우선순위 낮음): `POST /events` 인증 부재(공유 시크릿 헤더 등 필요), ntfy 토픽명이 추측 가능한 문자열(랜덤화 고려).
 

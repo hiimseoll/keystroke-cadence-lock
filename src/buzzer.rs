@@ -17,7 +17,7 @@ fn tone_config(freq_hz: u32) -> PwmConfig {
     let mut c = PwmConfig::default();
     c.divider = divider.into();
     c.top = top;
-    c.compare_a = top / 8; // 낮은 듀티비 = 조용한 음량
+    c.compare_a = top / 2; // 8(낮음)~2(높음)
     c
 }
 

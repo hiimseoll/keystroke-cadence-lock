@@ -32,10 +32,9 @@ use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
-use display_interface_spi::SPIInterface;
-use embassy_rp::spi::{Config as SpiConfig, Spi};
-use embedded_hal_bus::spi::ExclusiveDevice;
 use core::sync::atomic::Ordering;
+use embassy_rp::i2c::{Config as I2cConfig, I2c};
+use ssd1306::I2CDisplayInterface;
 
 use auth::handle_submit;
 use keypad::{handle_key, scan_matrix};
@@ -129,11 +128,11 @@ async fn main(spawner: Spawner) {
     oled_rst.set_high();
     Timer::after(Duration::from_millis(10)).await;
 
-    let oled_dc = Output::new(p.PIN_8, Level::Low);
-    let oled_cs = Output::new(p.PIN_5, Level::High);
-    let spi = Spi::new_blocking_txonly(p.SPI0, p.PIN_6, p.PIN_7, SpiConfig::default());
-    let spi_dev = ExclusiveDevice::new_no_delay(spi, oled_cs).unwrap();
-    let oled_interface = SPIInterface::new(spi_dev, oled_dc);
+    // --- OLED (I2C1: SDA=GP10, SCL=GP11 / GP12=VCC 점프, GP13=GND 점프, 둘 다 Input으로 절대 미구동) ---
+    let _oled_vcc_pin = Input::new(p.PIN_12, Pull::None);
+    let _oled_gnd_pin = Input::new(p.PIN_13, Pull::None);
+    let i2c = I2c::new_blocking(p.I2C1, p.PIN_11, p.PIN_10, I2cConfig::default());
+    let oled_interface = I2CDisplayInterface::new(i2c);
     let mut display = oled::init_display(oled_interface).unwrap();
     let mut lockout = LockoutState::new();
     let mut last_wifi_shown = false;
