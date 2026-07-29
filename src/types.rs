@@ -9,7 +9,9 @@ use core::sync::atomic::AtomicBool;
 use embassy_net::Ipv4Address;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::Duration;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_time::{Duration, Instant};
+use heapless::Deque;
 
 // --- 키패드 ---
 pub const ROWS: usize = 4;
@@ -80,3 +82,17 @@ pub static WIFI_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 pub const ACTIVE_POLL_INTERVAL: Duration = Duration::from_micros(200);
 pub const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+pub const EVENT_BUFFER_CAPACITY: usize = 10;
+
+pub struct BufferedEvent {
+    pub lock_unlocked: bool,
+    pub wrong_pin: bool,
+    pub wrong_rhythm: bool,
+    pub reconstruction_error: Option<f32>,
+    pub retry_count: u8,
+    pub occurred_at: Instant,
+}
+
+pub static EVENT_BUFFER: Mutex<CriticalSectionRawMutex, Deque<BufferedEvent, EVENT_BUFFER_CAPACITY>> =
+    Mutex::new(Deque::new());

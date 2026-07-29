@@ -7,6 +7,7 @@ import json
 import sqlite3
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime, timedelta, timezone
 
 DB_PATH = "/home/theseol16/keystroke-cadence-lock/data/events.db"
 PORT = 8080
@@ -16,14 +17,22 @@ NTFY_BASE_URL = "http://localhost:8081"  # 같은 서버 안에서 통신하므�
 ANOMALY_THRESHOLD = 0.575790  # src/model.rs의 값과 동일하게 유지 (재학습 시 같이 갱신)
 
 def insert_event(data: dict) -> None:
+    delay_secs = int(data.get("delay_secs", 0))
+    event_at = (
+        (datetime.now(timezone.utc) - timedelta(seconds=delay_secs))
+        .strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+        + "Z"
+    )
+
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute(
             """
-            INSERT INTO auth_events (lock_unlocked, wrong_pin, wrong_rhythm, reconstruction_error, retry_count)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO auth_events (event_at, lock_unlocked, wrong_pin, wrong_rhythm, reconstruction_error, retry_count)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
+                event_at,
                 int(bool(data["lock_unlocked"])),
                 int(bool(data["wrong_pin"])),
                 int(bool(data["wrong_rhythm"])),
@@ -34,7 +43,6 @@ def insert_event(data: dict) -> None:
         conn.commit()
     finally:
         conn.close()
-
 
 def notify(topic: str, title: str, message: str) -> None:
     req = urllib.request.Request(
@@ -75,7 +83,7 @@ def maybe_notify(data: dict) -> None:
         notify(
             "keystroke-wrong-rhythm",
             "리듬 이상 (문 열림)",
-            f"PIN은 맞았지만 리듬이 평소와 다릅니다.{pct_text} 문은 열렸습니다git commit -m "feat: differentiate duress ntfy messages, express rhythm deviation as multiplier".",
+            f"PIN은 맞았지만 리듬이 평소와 다릅니다.{pct_text} 문은 열렸습니다.",
         )
     elif lock_unlocked:
         notify("keystroke-lock-unlocked", "문 열림", "정상적으로 문이 열렸습니다.")
@@ -101,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(body)
             insert_event(data)
             maybe_notify(data)
-        except (json.JSONDecodeError, KeyError, sqlite3.Error) as e:
+        except Exception as e:
             self.send_response(400)
             self.end_headers()
             self.wfile.write(str(e).encode())
