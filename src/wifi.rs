@@ -16,6 +16,7 @@ use embassy_rp::peripherals::PIO0;
 use embassy_time::{Duration, Timer};
 use embedded_io_async::Write as _;
 use heapless::String;
+use embassy_futures::select::{select, Either};
 
 use crate::types::{
     SharedControl, SERVER_ADDR, SERVER_HOST_HEADER, SERVER_PORT, WIFI_CONNECTED, WIFI_PASSWORD,
@@ -106,11 +107,23 @@ pub async fn log_event(
     let mut socket = TcpSocket::new(stack, &mut rx_buffer, &mut tx_buffer);
     socket.set_timeout(Some(Duration::from_secs(5)));
 
-    if socket.connect((SERVER_ADDR, SERVER_PORT)).await.is_err() {
-        defmt::warn!("db log: connect failed");
-        return;
+    match select(
+        socket.connect((SERVER_ADDR, SERVER_PORT)),
+        Timer::after(Duration::from_secs(5)),
+    )
+        .await
+    {
+        Either::First(Ok(())) => {}
+        Either::First(Err(_)) => {
+            defmt::warn!("db log: connect failed");
+            return;
+        }
+        Either::Second(()) => {
+            defmt::warn!("db log: connect timed out");
+            return;
+        }
     }
-
+    
     if socket.write_all(request.as_bytes()).await.is_err() {
         defmt::warn!("db log: write failed");
         return;
