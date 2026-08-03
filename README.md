@@ -4,6 +4,8 @@
   <img src="docs/images/hardware.png" alt="키패드, OLED, RP2040이 브레드보드에 조립된 하드웨어 사진" width="500">
   <br>
   <sub>완성된 하드웨어 — RP2040(Pico W), 4x4 키패드, I2C OLED, 부저</sub>
+  <br>
+  <a href="https://drive.google.com/file/d/14EqH7eK0Z4EiU-GF3VuqNkVawSXuVXZv/view?resourcekey">시연 영상 보기</a>
 </p>
 
 PIN 입력 시 키를 누르는 리듬(dwell/interval)을 학습해 인증에 보조 신호로 사용하는 도어락 프로젝트. RP2040(Raspberry Pi Pico W) + embassy-rp로 키패드 입력, 온디바이스 CNN 추론, OLED UI, WiFi를 통한 서버 로깅 및 모바일 알림까지 구현되어 있다. SAMD21 기반 초기 버전은 `setup/samd21-toolchain` 브랜치 참고.
